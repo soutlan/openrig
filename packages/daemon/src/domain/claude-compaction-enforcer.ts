@@ -1,5 +1,10 @@
 import type { InputReadDiagnostic } from "./input-read-diagnostic.js";
 import { compactEvidenceSince, type CompactTranscriptEvidence } from "./compact-transcript-evidence.js";
+import type {
+  CompactionRuntimeSpec,
+  EarlyNativeCompactionInfo,
+  MissingRecapInfo,
+} from "./compaction-runtime-spec.js";
 import type { PickupCompaction } from "./queue-pickup.js";
 import type { TerminalActor, TerminalPolicyStore } from "./terminal-policy.js";
 import { TerminalPolicyRefusal } from "./terminal-policy.js";
@@ -230,7 +235,15 @@ export type EnforcerSkipReason =
   | "no_compact_boundary"
   /** #4839 (opt-in): a person or the operator agent wrote to the seat recently, so a new automatic preparation waits, up to
    *  the fixed maximum delay counted from when compaction first became due. */
-  | "live_conversation_delayed";
+  | "live_conversation_delayed"
+  /** Native runtime compacted the conversation before managed preparation completed; recovery queued directly. */
+  | "early_native_compaction";
+
+const DEFAULT_CLAUDE_COMPACTION_SPEC: CompactionRuntimeSpec = {
+  runtime: "claude-code",
+  runtimeLabel: "Claude (claude-code)",
+  resolvePolicy: (settingsStore) => settingsStore.resolveClaudeCompactionPolicy(),
+};
 
 /** Out-of-contract thresholds (0, 101, NaN, a non-integer) are treated as disabled. */
 export function isValidThresholdPercent(value: unknown): boolean {
@@ -725,6 +738,12 @@ function stoppedBeforeSending(attempt: PreparationAttempt): boolean {
     && attempt.sends === 0 && (attempt.delivery === "pending" || attempt.delivery === "not_sent");
 }
 interface PreparationAttempt extends PreparationState {
+  /** Session name owning this attempt (for spec callbacks). */
+  sessionName?: string;
+  /** Path to COMPACTION-STATE.json when durable artifact lives outside the attempt directory (e.g. Codex RECAP.md). */
+  recordFile?: string;
+  /** Optional sandbox-writable draft path passed to the prep prompt (e.g. Codex RECAP-DRAFT.md). */
+  draftPath?: string;
   /** Older recovered attempts may have no recorded start. */
   startedAt?: number;
   sends: number;
@@ -871,6 +890,7 @@ interface CompactionRecord {
   deadlineAt: number | null;
   sends: number;
   mapPath: string;
+  draftPath?: string;
   marker: string;
   compactInstruction: string;
   preparationRoot: string | null;
@@ -927,6 +947,10 @@ interface CompactionRecord {
   compactEvidence?: CompactTranscriptEvidence["state"];
   /** #5053: why the transcript could not say, for `compactEvidence: "unknown"`. */
   compactEvidenceDetail?: string;
+  /** Recorded when native runtime compacted before OpenRig submitted `/compact`. */
+  nativeCompactedBeforePrep?: EarlyNativeCompactionInfo;
+  /** Recorded when durable recap storage was missing or unreadable at post-compaction recovery. */
+  missingRecap?: MissingRecapInfo;
   updatedAt: number;
 }
 
@@ -1067,6 +1091,14 @@ function readCompactionRecord(file: string): CompactionRecord | null {
       && (r.compactTranscriptPath === undefined || text(r.compactTranscriptPath))
       && (r.compactEvidence === undefined || COMPACT_EVIDENCE_STATES.has(r.compactEvidence))
       && (r.compactEvidenceDetail === undefined || text(r.compactEvidenceDetail))
+      && (r.draftPath === undefined || text(r.draftPath))
+      && (r.nativeCompactedBeforePrep === undefined || (typeof r.nativeCompactedBeforePrep === "object" && r.nativeCompactedBeforePrep !== null
+        && text(r.nativeCompactedBeforePrep.attemptId) && text(r.nativeCompactedBeforePrep.observedAt)
+        && typeof r.nativeCompactedBeforePrep.recapPresent === "boolean" && textOrNull(r.nativeCompactedBeforePrep.recapPath)
+        && text(r.nativeCompactedBeforePrep.detail)))
+      && (r.missingRecap === undefined || (typeof r.missingRecap === "object" && r.missingRecap !== null
+        && text(r.missingRecap.attemptId) && text(r.missingRecap.detectedAt) && textOrNull(r.missingRecap.recapPath)
+        && text(r.missingRecap.detail)))
       && (carry === undefined || (typeof carry === "object" && carry !== null && textOrNull(carry.mapPath) && textOrNull(carry.compactInstruction)
         && (carry.skipMap === undefined || (text(carry.skipMap?.mapPath) && text(carry.skipMap?.marker)))));
     return valid ? r : null;
@@ -1080,6 +1112,12 @@ function strandedSummary(record: CompactionRecord): StrandedCompaction {
 export class ClaudeCompactionEnforcer {
   private readonly settingsStore: SettingsStore;
   private readonly sessionTransport: SessionTransport;
+  private readonly spec: CompactionRuntimeSpec;
+  private readonly earlyNativeCompaction = new Map<string, EarlyNativeCompactionInfo>();
+  private readonly missingRecap = new Map<string, MissingRecapInfo>();
+  private readonly onNativeCompactedBeforePrep?: (sessionName: string, info: EarlyNativeCompactionInfo) => Promise<void> | void;
+  private readonly onMissingRecap?: (sessionName: string, info: MissingRecapInfo) => Promise<void> | void;
+  private readonly onUnconfirmedCompaction?: (sessionName: string, info: UnconfirmedCompaction) => Promise<void> | void;
   private readonly dedupWindowMs: number;
   private readonly postCompactRestoreCooldownMs: number;
   private readonly autoRetryAfterStopMs: number;
@@ -1185,6 +1223,14 @@ export class ClaudeCompactionEnforcer {
     settingsStore: SettingsStore,
     sessionTransport: SessionTransport,
     opts?: {
+      /** Runtime parameterization spec (defaults to built-in Claude Code spec). */
+      spec?: CompactionRuntimeSpec;
+      /** Notified when the native runtime compacted before OpenRig submitted `/compact`. */
+      onNativeCompactedBeforePrep?: (sessionName: string, info: EarlyNativeCompactionInfo) => Promise<void> | void;
+      /** Notified when durable recap storage is missing or unreadable at post-compaction recovery. */
+      onMissingRecap?: (sessionName: string, info: MissingRecapInfo) => Promise<void> | void;
+      /** Notified when a submitted `/compact` finishes without native compaction confirmation. */
+      onUnconfirmedCompaction?: (sessionName: string, info: UnconfirmedCompaction) => Promise<void> | void;
       /** Resolves with `unaddressed` when no recovery recipient resolves: the run records why, and later polls try again. */
       onPreparationFailure?: (failure: PreparationFailure) => Promise<void | PreparationNoticeUnaddressed>;
       /** Re-check the compaction notices a seat holds against its current recovery capacity (`recoveryInability`). */
@@ -1233,6 +1279,10 @@ export class ClaudeCompactionEnforcer {
       }) => Promise<void> | void;
     },
   ) {
+    this.spec = opts?.spec ?? DEFAULT_CLAUDE_COMPACTION_SPEC;
+    this.onNativeCompactedBeforePrep = opts?.onNativeCompactedBeforePrep;
+    this.onMissingRecap = opts?.onMissingRecap;
+    this.onUnconfirmedCompaction = opts?.onUnconfirmedCompaction;
     this.onRestoreDeliveryFailure = opts?.onRestoreDeliveryFailure;
     this.onRestoreDeliveryComplete = opts?.onRestoreDeliveryComplete;
     this.onRestoreUptakeUnknown = opts?.onRestoreUptakeUnknown;
@@ -1266,22 +1316,46 @@ export class ClaudeCompactionEnforcer {
     this.liveConversationRecentMs = opts?.liveConversationRecentMs ?? LIVE_CONVERSATION_RECENT_MS_DEFAULT;
   }
 
+  supportsRuntime(runtime: string | null | undefined): boolean {
+    return runtime === this.spec.runtime;
+  }
+
+  getEarlyNativeCompaction(sessionName: string): EarlyNativeCompactionInfo | null {
+    return this.earlyNativeCompaction.get(sessionName) ?? null;
+  }
+
+  getMissingRecap(sessionName: string): MissingRecapInfo | null {
+    return this.missingRecap.get(sessionName) ?? null;
+  }
+
+  private resolvePolicy(): ClaudeCompactionPolicy {
+    return this.spec.resolvePolicy(this.settingsStore);
+  }
+
+  private get firstPostCompactStage(): PendingPostCompactStage {
+    return this.spec.firstPostCompactStage ?? "turn_boundary";
+  }
+
   /**
    * Inspect a single observation and trigger /compact when policy says so.
    * Safe to call on every poll tick; non-eligible inputs return early
    * with a skip reason and never touch SessionTransport.
    */
   async maybeAutoCompact(input: EnforcerInput): Promise<EnforcerOutcome> {
-    if (input.runtime === "claude-code") this.noteTranscriptPath(input);
+    if (input.runtime === this.spec.runtime) this.noteTranscriptPath(input);
     this.reconcilePreparations();
     this.checkRestoreUptake(input.sessionName);
     const gated = await this.endedAttemptGate(input);
-    // Every sampled poll of a Claude seat, the gate's too: a seat at its context wall may wait at the gate on every poll.
+    // Every sampled poll of a supported seat, the gate's too: a seat at its context wall may wait at the gate on every poll.
     // An unsampled poll re-checks in drainPendingPreparedCompact.
-    if (input.runtime === "claude-code" && input.usedPercentage != null) await this.recheckHeldNotices(input.sessionName);
+    if (input.runtime === this.spec.runtime && input.usedPercentage != null) await this.recheckHeldNotices(input.sessionName);
     if (gated) return gated;
-    if (input.runtime === "claude-code" && input.usedPercentage != null) this.reseedIfOwed(input.sessionName);
-    return this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input), () => this.observeAutoCompact(input));
+    if (input.runtime === this.spec.runtime && input.usedPercentage != null) this.reseedIfOwed(input.sessionName);
+    const outcome = await this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input), () => this.observeAutoCompact(input));
+    if (!outcome.triggered && outcome.reason === "early_native_compaction") {
+      return this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input), () => this.observeAutoCompact(input));
+    }
+    return outcome;
   }
 
   private liveGeneration(session: string): string | null {
@@ -1292,44 +1366,62 @@ export class ClaudeCompactionEnforcer {
    *  occupant and conversation, the seat must read idle. Runs outside the delivery lease, as the manual path's idle wait. */
   private async endedAttemptGate(input: EnforcerInput): Promise<EnforcerOutcome | null> {
     const session = input.sessionName;
-    if (input.runtime !== "claude-code" || input.usedPercentage == null) return null;
+    if (input.runtime !== this.spec.runtime || input.usedPercentage == null) return null;
     this.recoverSeat(input);
     // The gate holds a fresh request, not the record of the one that ended: count it now, so a seat that doesn't read idle
     // again still opens its preparation notice (sends nothing; the guarded poll's own count is then a no-op).
     try {
-      const policy = this.settingsStore.resolveClaudeCompactionPolicy();
+      const policy = this.resolvePolicy();
       if (isValidThresholdPercent(policy.thresholdPercent)) await this.noteEndedPreparation(input, policy);
     } catch { /* the guarded poll counts it */ }
     const ended = this.lastEnded.get(session);
-    if (!ended) return null;
     const live = this.liveGeneration(session);
-    // A generation that reads unknown for a moment is not another occupant: the ended attempt is kept (below).
-    if (ended.occupantGeneration === null || (live !== null && live !== ended.occupantGeneration)
-      || (ended.sessionId && input.sessionId && ended.sessionId !== input.sessionId)
-      || this.now() - ended.endedAt >= this.restartRecoveryWindowMs) {
-      this.lastEnded.delete(session);
-      return null;
+    if (ended) {
+      // A generation that reads unknown for a moment is not another occupant: the ended attempt is kept (below).
+      if (ended.occupantGeneration === null || (live !== null && live !== ended.occupantGeneration)
+        || (ended.sessionId && input.sessionId && ended.sessionId !== input.sessionId)
+        || this.now() - ended.endedAt >= this.restartRecoveryWindowMs) {
+        this.lastEnded.delete(session);
+      }
     }
     let policy: ClaudeCompactionPolicy;
-    try { policy = this.settingsStore.resolveClaudeCompactionPolicy(); } catch { return null; }
+    try { policy = this.resolvePolicy(); } catch { return null; }
     if (!policy.enabled || !isValidThresholdPercent(policy.thresholdPercent) || input.usedPercentage < policy.thresholdPercent) return null;
     if (this.pendingPostCompactRestore.has(session)) return null;
     const attempt = this.pendingPreCompactPrep.get(session);
-    // The replacement whose request hasn't gone out yet (a busy send refused it) stays behind the gate.
-    const unsentReplacement = attempt?.mode === "automatic" && attempt.status === "sending" && attempt.afterEnded !== undefined;
-    if (attempt && !unsentReplacement && (attempt.status !== "stopped" || attempt.cancelled || attempt.compact !== "not_sent")) return null;
-    // The stopped attempt's cooldown holds after a restart too.
-    if (this.now() - ended.endedAt < this.autoRetryAfterStopMs) return { triggered: false, reason: "preparation_stopped" };
-    // With no occupant to name, no attempt could begin (it would stop as occupant_generation_unavailable and drop this one).
-    if (live === null) return { triggered: false, reason: "occupant_generation_unavailable" };
-    // One readiness read, with no wait after it: this runs inside the monitor's serial poll, so a busy seat must not hold
-    // the other seats' polls. A busy seat, or a read that fails, waits for a later poll.
-    let idle: { ok: boolean };
-    try { idle = await this.sessionTransport.waitUntilIdle(session, CAPTURE_READABLE_BUDGET_MS, undefined, { singleObservation: true, allowDraft: true }); }
-    catch { idle = { ok: false }; }
-    if (!idle.ok) return { triggered: false, reason: "waiting_for_idle" };
-    // The gate is used up only when the replacement request goes out (deliverPreparation), and that send checks idle
-    // again: an observation refused as stale, or a peer's turn starting before the send, keeps it.
+    if (this.lastEnded.has(session)) {
+      const currentEnded = this.lastEnded.get(session)!;
+      // The replacement whose request hasn't gone out yet (a busy send refused it) stays behind the gate.
+      const unsentReplacement = attempt?.mode === "automatic" && attempt.status === "sending" && attempt.afterEnded !== undefined;
+      if (attempt && !unsentReplacement && (attempt.status !== "stopped" || attempt.cancelled || attempt.compact !== "not_sent")) return null;
+      // The stopped attempt's cooldown holds after a restart too.
+      if (this.now() - currentEnded.endedAt < this.autoRetryAfterStopMs) return { triggered: false, reason: "preparation_stopped" };
+      // With no occupant to name, no attempt could begin (it would stop as occupant_generation_unavailable and drop this one).
+      if (live === null) return { triggered: false, reason: "occupant_generation_unavailable" };
+      // One readiness read, with no wait after it: this runs inside the monitor's serial poll, so a busy seat must not hold
+      // the other seats' polls. A busy seat, or a read that fails, waits for a later poll.
+      let idle: { ok: boolean };
+      try { idle = await this.sessionTransport.waitUntilIdle(session, CAPTURE_READABLE_BUDGET_MS, undefined, { singleObservation: true, allowDraft: true }); }
+      catch { idle = { ok: false }; }
+      if (!idle.ok) return { triggered: false, reason: "waiting_for_idle" };
+      // The gate is used up only when the replacement request goes out (deliverPreparation), and that send checks idle
+      // again: an observation refused as stale, or a peer's turn starting before the send, keeps it.
+      return null;
+    }
+    // Runtimes where sending a normal message while running interrupts or redirects the active turn (e.g. Codex)
+    // gate automatic preparation start/delivery on an idle seat with no pending permission prompt.
+    if (this.spec.requireIdleForPreparation && !this.triggeredAboveThreshold.has(session)) {
+      const needsPrepDelivery = !attempt
+        || (attempt.mode === "automatic" && attempt.status === "sending")
+        || (attempt.status === "stopped" && attempt.stoppedAt !== undefined && !attempt.cancelled
+          && attempt.compact === "not_sent" && this.now() - attempt.stoppedAt >= this.autoRetryAfterStopMs);
+      if (needsPrepDelivery) {
+        let idle: { ok: boolean };
+        try { idle = await this.sessionTransport.waitUntilIdle(session, CAPTURE_READABLE_BUDGET_MS, undefined, { singleObservation: true, allowDraft: true }); }
+        catch { idle = { ok: false }; }
+        if (!idle.ok) return { triggered: false, reason: "waiting_for_idle" };
+      }
+    }
     return null;
   }
 
@@ -1343,8 +1435,16 @@ export class ClaudeCompactionEnforcer {
     const held = this.getOwedRestore(sessionName);
     if (held?.held) return { stage: owed === "compliance_prompt" ? "restoring" : owed === "restore_prompt" ? "compacted" : "compacting", detail: held.detail };
     if (owed === "compliance_prompt") return { stage: "restoring", detail: "mid-restore: the restore request was sent and the post-restore audit is still owed" };
-    if (owed === "restore_prompt") return { stage: "compacted", detail: "compacted, with its restore not yet requested" };
     const attempt = this.pendingPreCompactPrep.get(sessionName);
+    if (owed === "restore_prompt") {
+      if (this.awaitingCompactSignal.has(sessionName)) {
+        return { stage: "compacting", detail: "being compacted: /compact was submitted and OpenRig is waiting for native compaction confirmation" };
+      }
+      if (attempt?.compact === "uncertain") {
+        return { stage: "compacting", detail: "possibly being compacted: /compact may have been submitted (its result was lost) and recovery hasn't started" };
+      }
+      return { stage: "compacted", detail: "compacted, with its restore not yet requested" };
+    }
     if (owed === "turn_boundary") {
       return { stage: "compacting", detail: attempt?.compact === "uncertain"
         ? "possibly being compacted: /compact may have been submitted (its result was lost) and the post-compaction steps haven't started"
@@ -1388,9 +1488,9 @@ export class ClaudeCompactionEnforcer {
   /** The first time this daemon reaches a seat (a poll, a manual request, a state read): pick up its record from before a
    *  restart, with the policy's preparation root (`recoverAfterRestart`). */
   recoverSeat(seat: { sessionName: string; cwd?: string | null; runtime: string | null }): void {
-    if (seat.runtime !== "claude-code" || this.recovered.has(seat.sessionName)) return;
+    if (seat.runtime !== this.spec.runtime || this.recovered.has(seat.sessionName)) return;
     let preparationRoot: string | null = null;
-    try { preparationRoot = this.settingsStore.resolveClaudeCompactionPolicy().preparationRoot || null; } catch { /* default roots */ }
+    try { preparationRoot = this.resolvePolicy().preparationRoot || null; } catch { /* default roots */ }
     this.recoverAfterRestart(seat, preparationRoot);
   }
 
@@ -1417,9 +1517,12 @@ export class ClaudeCompactionEnforcer {
         ? " Input may already be in the composer; OpenRig checks it before another paste. Inspect the pane before submitting or clearing it." : ""}${lastDelivery.unreadable
         ? " The operator’s draft-protection settings still apply." : ""}`;
     const step = steps[stage];
-    const waiting = stage === "turn_boundary" ? this.awaitingCompactSignal.get(sessionName) : undefined;
+    const waiting = stage === this.firstPostCompactStage ? this.awaitingCompactSignal.get(sessionName) : undefined;
     if (waiting) {
-      return { stage, held: false, ...last, detail: `OpenRig owes this seat its ${step} once the seat reports its compaction (a SessionStart hook with source compact, from this occupant, after this /compact was written), or once the seat's transcript shows this /compact's compaction boundary. If neither has come by ${new Date(waiting.writeAt + this.compactSignalWaitMs).toISOString()} (${Math.round(this.compactSignalWaitMs / 60_000)} minutes after the write), the attempt ends unconfirmed and nothing is sent, unless the transcript shows this /compact still queued behind a turn (it then waits until ${new Date(waiting.writeAt + this.lateCompactSignalWatchMs).toISOString()}) or already run (it then waits ${Math.round(this.compactRunGraceMs / 60_000)} minutes from the run for its boundary); a report or boundary that arrives later still gets the ${step} once.` };
+      const waitDetail = this.spec.runtime === "codex"
+        ? `OpenRig owes this seat its ${step} once Codex's native rollout confirms compaction for this conversation after this /compact was written. If confirmation has not arrived by ${new Date(waiting.writeAt + this.compactSignalWaitMs).toISOString()} (${Math.round(this.compactSignalWaitMs / 60_000)} minutes after the write), the attempt ends unconfirmed and nothing is sent; a native compaction record arriving before ${new Date(waiting.writeAt + this.lateCompactSignalWatchMs).toISOString()} still gets the ${step} once.`
+        : `OpenRig owes this seat its ${step} once the seat reports its compaction (a SessionStart hook with source compact, from this occupant, after this /compact was written), or once the seat's transcript shows this /compact's compaction boundary. If neither has come by ${new Date(waiting.writeAt + this.compactSignalWaitMs).toISOString()} (${Math.round(this.compactSignalWaitMs / 60_000)} minutes after the write), the attempt ends unconfirmed and nothing is sent, unless the transcript shows this /compact still queued behind a turn (it then waits until ${new Date(waiting.writeAt + this.lateCompactSignalWatchMs).toISOString()}) or already run (it then waits ${Math.round(this.compactRunGraceMs / 60_000)} minutes from the run for its boundary); a report or boundary that arrives later still gets the ${step} once.`;
+      return { stage, held: false, ...last, detail: waitDetail };
     }
     if (!this.afterUncertainCompact.has(sessionName)) {
       return { stage, held: failed, ...last, detail: `OpenRig owes this seat its ${step} next, sent once the pane is idle or after two consecutive polls cannot determine its activity.${failure}` };
@@ -1457,7 +1560,7 @@ export class ClaudeCompactionEnforcer {
     const { fallbackSessionId, identityConflict, ...observation } = input;
     const unsampled: EnforcerInput = { ...observation, usedPercentage: null };
     const observe = (): EnforcerOutcome | undefined => {
-      if (unsampled.runtime !== "claude-code") return { triggered: false, reason: "runtime_filter" };
+      if (unsampled.runtime !== this.spec.runtime) return { triggered: false, reason: "runtime_filter" };
       if (!this.pendingPostCompactRestore.has(unsampled.sessionName)) {
         return { triggered: false, reason: "no_pending_stage" };
       }
@@ -1470,7 +1573,7 @@ export class ClaudeCompactionEnforcer {
     };
     return this.withDeliveryGuard(unsampled, async () => {
       if (!unsampled.sessionId && fallbackSessionId) unsampled.sessionId = fallbackSessionId;
-      const policy = this.settingsStore.resolveClaudeCompactionPolicy();
+      const policy = this.resolvePolicy();
       if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
       return (await this.drainPendingStage(unsampled, policy)) ?? { triggered: false, reason: "no_pending_stage" };
     }, observe);
@@ -1492,7 +1595,7 @@ export class ClaudeCompactionEnforcer {
     this.recoverSeat(input);
     this.reconcilePreparations();
     this.checkRestoreUptake(input.sessionName);
-    if (input.runtime === "claude-code") {
+    if (input.runtime === this.spec.runtime) {
       // #3389: this runs every poll for a seat with no fresh sample, the one that owes a late report's sequence.
       this.noteTranscriptPath(input);
       this.reseedIfOwed(input.sessionName);
@@ -1502,14 +1605,17 @@ export class ClaudeCompactionEnforcer {
     }
     // A probe for a prepared map must not queue behind lifecycle work when only a post-compact stage is owed.
     const pending = this.pendingPreCompactPrep.get(input.sessionName);
-    if (input.runtime !== "claude-code" || pending?.mode !== "automatic" || pending.status !== "waiting"
+    if (input.runtime !== this.spec.runtime || pending?.mode !== "automatic" || pending.status !== "waiting"
       || pending.delivery === "pending") return { triggered: false, reason: "no_pending_stage" };
     const observe = (): EnforcerOutcome | undefined => {
       const attempt = this.pendingPreCompactPrep.get(input.sessionName);
-      if (input.runtime !== "claude-code" || attempt !== pending || attempt?.mode !== "automatic" || attempt.status !== "waiting"
+      if (input.runtime !== this.spec.runtime || attempt !== pending || attempt?.mode !== "automatic" || attempt.status !== "waiting"
         || attempt.delivery === "pending") return { triggered: false, reason: "no_pending_stage" };
-      const threshold = this.settingsStore.resolveClaudeCompactionPolicy().thresholdPercent;
+      const threshold = this.resolvePolicy().thresholdPercent;
       if (!isValidThresholdPercent(threshold)) return { triggered: false, reason: "invalid_policy" };
+      if (this.detectAndHandleEarlyNativeCompaction(input, attempt)) {
+        return { triggered: false, reason: "no_pending_stage" };
+      }
       const otherConversation = !!attempt.sessionId && !!input.sessionId && attempt.sessionId !== input.sessionId;
       // Another conversation, known on both sides, ends an armed or held map, as on the fresh path, also one whose map isn't
       // complete yet: a later sample whose conversation reads unknown must not compact with it.
@@ -1522,7 +1628,7 @@ export class ClaudeCompactionEnforcer {
       // Reconcile accepted identity even when a low-usage return keeps this attempt alive.
       const identityHeld = this.conversationIdentityHeld(input.conversationChangeOnly ? { ...input, sessionId: null } : input, contrary);
       const dropped = !input.conversationChangeOnly && lastUsedPercentage != null && lastUsedPercentage < threshold;
-      if (dropped && !attempt.compactInFlight && this.mapReady(attempt)) {
+      if (dropped && !attempt.compactInFlight && this.mapReady(attempt, false, input.sessionId)) {
         // A held map ends, as on a fresh dip. An attempt not held keeps its deadline (and a later fresh sample above may
         // still use its map), but a stale sample never compacts it.
         if (attempt.prepared) {
@@ -1539,7 +1645,7 @@ export class ClaudeCompactionEnforcer {
     return this.withDeliveryGuard(unsampled, async () => {
       const attempt = this.pendingPreCompactPrep.get(input.sessionName)!; // Revalidated under the writing lease.
       if (!unsampled.sessionId && fallbackSessionId) unsampled.sessionId = fallbackSessionId;
-      if (!this.mapReady(attempt)) return { triggered: false, reason: "no_pending_stage" };
+      if (!this.mapReady(attempt, false, unsampled.sessionId)) return { triggered: false, reason: "no_pending_stage" };
       // The same growth rule as on a fresh sample: a stale sample (a restart, a slow sidecar) that usage has carried
       // PREPARED_MAP_MAX_GROWTH_PERCENT above the map retires it instead of compacting with it.
       if (attempt.prepared && !attempt.compactInFlight && lastUsedPercentage != null && attempt.mapUsedPercentage !== undefined
@@ -1605,16 +1711,16 @@ export class ClaudeCompactionEnforcer {
     try {
       // Recording a conversation change/hold is custody work, including while typing is paused. It grants no input
       // permission. Release that lease before taking the writing lease, then revalidate the observation and attempt.
-      const observed = observe && guard && input.runtime === "claude-code"
+      const observed = observe && guard && input.runtime === this.spec.runtime
         ? await guard.custody([guard.target(input.sessionName).nodeId], async () => observeIfCurrent())
         : observe ? observeIfCurrent() : undefined;
-      const outcome = observed ?? (guard && input.runtime === "claude-code"
+      const outcome = observed ?? (guard && input.runtime === this.spec.runtime
         ? await guard.lifecycle([guard.target(input.sessionName).nodeId], runIfCurrent, [], { draftChecked: true }) : await runIfCurrent());
       // Refusals before send (policy, guard, observation) must be visible too. A send has already recorded its full result.
       // Waiting for the seat's report of its compaction is no delivery: nothing was attempted, so nothing failed. Nor is an
       // attempt that ended boundary-unconfirmed (#5053): no restore is owed, so none failed.
       if (!outcome.triggered && outcome.reason !== "awaiting_compact_signal" && outcome.reason !== "no_compact_boundary"
-        && record?.record.lastDelivery === previous) {
+        && outcome.reason !== "early_native_compaction" && record?.record.lastDelivery === previous) {
         this.recordRestoreFailure(input.sessionName, stage, record, { ok: false, reason: outcome.reason });
       }
       return outcome;
@@ -1727,7 +1833,7 @@ export class ClaudeCompactionEnforcer {
     const attemptId = this.records.get(input.sessionName)?.record.attemptId;
     const isCurrent = () => {
       const liveGen = stageGen != null ? this.resolveOccupantGeneration?.(input.sessionName) ?? null : null;
-      const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled
+      const enabled = this.resolvePolicy().enabled
         || this.manualCompactionState.get(input.sessionName)?.operatorInitiated === true;
       return enabled
         && this.pendingPostCompactRestore.get(input.sessionName) === pendingStage
@@ -1748,7 +1854,7 @@ export class ClaudeCompactionEnforcer {
       allowDraftWhileIdle: true as const,
       ...((this.records.get(input.sessionName)?.record.lastDelivery?.unknownReadinessPolls ?? 0) >= UNKNOWN_READINESS_POLLS_BEFORE_DELIVERY
         ? { allowUnknownWhileIdle: true as const } : {}),
-      ...(partialWrite || (pendingStage === "turn_boundary" && this.afterUncertainCompact.has(input.sessionName)) ? { preserveInput: true as const } : {}),
+      ...(partialWrite || (pendingStage === this.firstPostCompactStage && this.afterUncertainCompact.has(input.sessionName)) ? { preserveInput: true as const } : {}),
       ...(input.isObservationCurrent ? { onInputEffect: (phase: "pasted" | "submitted") => { if (phase === "pasted") pasted = true; } } : {}),
       beforeWrite: () => {
         if (!isWriteCurrent()) throw new DeliveryGuardError("compaction_cancelled", "Managed compaction was cancelled or replaced; no further input is authorized.");
@@ -1786,12 +1892,12 @@ export class ClaudeCompactionEnforcer {
     if (identity) return identity;
     // #3389: an accepted /compact is not a compaction. The first step waits for the seat's own report of it, or for its
     // transcript's compact_boundary (#5053). Without either it never goes: the attempt waits, or ends failed.
-    if (pendingStage === "turn_boundary") {
+    if (pendingStage === this.firstPostCompactStage) {
       const gate = this.compactSignalGate(input.sessionName);
       if (gate === "pending") return { triggered: false, reason: "awaiting_compact_signal" };
       if (gate === "failed") return { triggered: false, reason: "no_compact_boundary" };
     }
-    if (pendingStage === "turn_boundary" && this.afterUncertainCompact.has(input.sessionName)) {
+    if (pendingStage === this.firstPostCompactStage && this.afterUncertainCompact.has(input.sessionName)) {
       // Only this attempt's possible /compact write is outstanding. A later Enter must not submit it.
       const box = await this.inputBoxStatus(input.sessionName);
       if (!isWriteCurrent()) return { triggered: false, reason: "preparation_stopped" };
@@ -1829,26 +1935,58 @@ export class ClaudeCompactionEnforcer {
       const extra = resolvePostCompactExtra(input.sessionName, this.openrigHome, policy.messageFilePath, userHome);
       // The packet is claimed before the request names it. A retry of this stage (a busy seat, a lost send) is the same
       // attempt and occupant, so it gets its claim back instead of taking another.
-      const packetClaim = claimRestorePacket({
+      const rec = this.records.get(input.sessionName)?.record;
+      const packetClaim = this.spec.runtime === "claude-code" ? claimRestorePacket({
         openrigHome: this.openrigHome,
         sessionName: input.sessionName,
-        attemptId: attempt?.attemptId ?? this.records.get(input.sessionName)?.record.attemptId ?? null,
+        attemptId: attempt?.attemptId ?? rec?.attemptId ?? null,
         occupantGeneration: stageGen ?? this.resolveOccupantGeneration?.(input.sessionName) ?? null,
+      }) : null;
+      const recapInspection = this.spec.inspectDurableRecap?.({
+        sessionName: input.sessionName,
+        mapPath: rec?.mapPath ?? attempt?.mapPath ?? "",
+        marker: rec?.marker ?? attempt?.marker ?? "",
+        settingsStore: this.settingsStore,
+      }) ?? null;
+      if (recapInspection && !recapInspection.exists) {
+        const activeAttemptId = rec?.attemptId ?? attempt?.attemptId ?? "unknown";
+        if (this.missingRecap.get(input.sessionName)?.attemptId !== activeAttemptId) {
+          const info: MissingRecapInfo = {
+            attemptId: activeAttemptId,
+            recapPath: recapInspection.path,
+            detectedAt: new Date(this.now()).toISOString(),
+            detail: recapInspection.detail ?? "durable recap file missing or unreadable",
+          };
+          this.missingRecap.set(input.sessionName, info);
+          this.persistStageFields(input.sessionName, { missingRecap: info });
+          if (this.onMissingRecap) {
+            void Promise.resolve().then(() => this.onMissingRecap!(input.sessionName, info)).catch((error) => {
+              console.warn("[compaction] missing recap notice failed", {
+                sessionName: input.sessionName,
+                attemptId: activeAttemptId,
+                errorClass: error instanceof Error ? error.name : typeof error,
+              });
+            });
+          }
+        }
+      }
+      const restorePrompt = (this.spec.buildRestorePrompt ?? buildPostCompactRestorePrompt)({
+        sessionName: input.sessionName,
+        openrigHome: this.openrigHome,
+        ...this.restoreMapFields(input.sessionName),
+        overflowCompactInstruction: this.restoreCarry.get(input.sessionName)?.compactInstruction ?? null,
+        transcriptPath: input.transcriptPath,
+        sessionId: input.sessionId,
+        postCompactInstruction: policy.messageInline,
+        postCompactInstructionFilePath: extra.filePath,
+        ignoredWrongSeatExtra: extra.ignoredWrongSeat,
+        packetClaim,
+        nativeCompactedBeforePrep: this.earlyNativeCompaction.get(input.sessionName) ?? rec?.nativeCompactedBeforePrep ?? null,
+        recapInspection,
       });
       const restore = await this.sendRestoreStage(
         input.sessionName,
-        buildPostCompactRestorePrompt({
-          sessionName: input.sessionName,
-          openrigHome: this.openrigHome,
-          ...this.restoreMapFields(input.sessionName),
-          overflowCompactInstruction: this.restoreCarry.get(input.sessionName)?.compactInstruction ?? null,
-          transcriptPath: input.transcriptPath,
-          sessionId: input.sessionId,
-          postCompactInstruction: policy.messageInline,
-          postCompactInstructionFilePath: extra.filePath,
-          ignoredWrongSeatExtra: extra.ignoredWrongSeat,
-          packetClaim,
-        }),
+        restorePrompt,
         sendOpts,
       );
       if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
@@ -1859,6 +1997,12 @@ export class ClaudeCompactionEnforcer {
         return { triggered: false, reason: "send_failed" };
       }
       this.reportIdentityFreeDelivery(input, "restore_prompt");
+      this.afterUncertainCompact.delete(input.sessionName);
+      this.lastInputBox.delete(input.sessionName);
+      const skipAudit = this.spec.skipEmptyCompliancePrompt === true && !policy.postRestoreAuditInstruction?.trim();
+      if (skipAudit) {
+        return this.completeRestoredAttempt(input, policy, "restore_prompt", restore, "compact-sent", isCurrent);
+      }
       this.pendingPostCompactRestore.set(input.sessionName, "compliance_prompt");
       this.persistStage(input.sessionName, "compliance_prompt", undefined, this.overUnreadableDelivery("restore_prompt", restore));
       this.restoreCarry.delete(input.sessionName);
@@ -1869,7 +2013,7 @@ export class ClaudeCompactionEnforcer {
     if (pendingStage === "compliance_prompt") {
       const compliance = await this.sendRestoreStage(
         input.sessionName,
-        buildPostCompactCompliancePrompt(policy.postRestoreAuditInstruction),
+        (this.spec.buildCompliancePrompt ?? buildPostCompactCompliancePrompt)(policy.postRestoreAuditInstruction),
         sendOpts,
       );
       if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
@@ -1879,45 +2023,56 @@ export class ClaudeCompactionEnforcer {
         return { triggered: false, reason: "send_failed" };
       }
       this.reportIdentityFreeDelivery(input, "compliance_prompt");
-      // The width receipt records post-restore usage. Without a current sample there is none to
-      // record, and a stale pre-compact figure would misreport the restore.
-      if (input.usedPercentage != null) {
-        await this.onPostRestoreComplete?.({
-          sessionName: input.sessionName,
-          occupantGeneration:
-            this.pendingStageGeneration.get(input.sessionName) ??
-            this.resolveOccupantGeneration?.(input.sessionName) ??
-            null,
-          postRestoreUsedPercentage: input.usedPercentage,
-          saturationBoundPercentage: policy.thresholdPercent,
-        });
-      }
-      if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
-      this.pendingPostCompactRestore.delete(input.sessionName);
-      this.persistStage(input.sessionName, "done", undefined, this.overUnreadableDelivery("compliance_prompt", compliance));
-      const doneAt = this.now();
-      this.persistStageFields(input.sessionName, { doneAt });
-      this.watchRestoreUptake(input.sessionName, this.records.get(input.sessionName)?.record);
-      this.records.delete(input.sessionName);
-      this.afterUncertainCompact.delete(input.sessionName);
-      this.restoreCarry.delete(input.sessionName);
-      // The attempt is finished, including one stopped after a lost /compact result whose restore this was.
-      const finished = this.pendingPreCompactPrep.get(input.sessionName);
-      if (finished?.status === "compact-sent" || finished?.compact === "uncertain") this.pendingPreCompactPrep.delete(input.sessionName);
-      this.pendingStageGeneration.delete(input.sessionName); // GHOST-STAGE (b): stage completed → drop its gen
-      this.postCompactRestoreCooldownUntil.set(
-        input.sessionName,
-        doneAt + this.postCompactRestoreCooldownMs,
-      );
-      // A high sample may now finish the audit, but must not re-arm automatic compaction.
-      if (input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent) {
-        this.triggeredAboveThreshold.delete(input.sessionName);
-      }
-      // OPR.0.4.3.14 — terminal manual-trigger stage (no-op for auto seats).
-      this.advanceManualStage(input.sessionName, "restore-sent", "audit-sent");
-      return { triggered: true };
+      return this.completeRestoredAttempt(input, policy, "compliance_prompt", compliance, "restore-sent", isCurrent);
     }
     return null;
+  }
+
+  private async completeRestoredAttempt(
+    input: EnforcerInput,
+    policy: ClaudeCompactionPolicy,
+    stage: "restore_prompt" | "compliance_prompt",
+    delivery: SendResult,
+    manualFrom: ManualCompactionStage,
+    isCurrent: () => boolean,
+  ): Promise<EnforcerOutcome> {
+    // The width receipt records post-restore usage. Without a current sample there is none to
+    // record, and a stale pre-compact figure would misreport the restore.
+    if (input.usedPercentage != null) {
+      await this.onPostRestoreComplete?.({
+        sessionName: input.sessionName,
+        occupantGeneration:
+          this.pendingStageGeneration.get(input.sessionName) ??
+          this.resolveOccupantGeneration?.(input.sessionName) ??
+          null,
+        postRestoreUsedPercentage: input.usedPercentage,
+        saturationBoundPercentage: policy.thresholdPercent,
+      });
+    }
+    if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
+    this.pendingPostCompactRestore.delete(input.sessionName);
+    this.persistStage(input.sessionName, "done", undefined, this.overUnreadableDelivery(stage, delivery));
+    const doneAt = this.now();
+    this.persistStageFields(input.sessionName, { doneAt });
+    this.watchRestoreUptake(input.sessionName, this.records.get(input.sessionName)?.record);
+    this.records.delete(input.sessionName);
+    this.afterUncertainCompact.delete(input.sessionName);
+    this.restoreCarry.delete(input.sessionName);
+    // The attempt is finished, including one stopped after a lost /compact result whose restore this was.
+    const finished = this.pendingPreCompactPrep.get(input.sessionName);
+    if (finished?.status === "compact-sent" || finished?.compact === "uncertain") this.pendingPreCompactPrep.delete(input.sessionName);
+    this.pendingStageGeneration.delete(input.sessionName); // GHOST-STAGE (b): stage completed → drop its gen
+    this.postCompactRestoreCooldownUntil.set(
+      input.sessionName,
+      doneAt + this.postCompactRestoreCooldownMs,
+    );
+    // A high sample may now finish the audit, but must not re-arm automatic compaction.
+    if (input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent) {
+      this.triggeredAboveThreshold.delete(input.sessionName);
+    }
+    // OPR.0.4.3.14 — terminal manual-trigger stage (no-op for auto seats).
+    this.advanceManualStage(input.sessionName, manualFrom, "audit-sent");
+    return { triggered: true };
   }
 
   /** Retire a different conversation's owed restore before resolving its hold. Custody-only: no input. */
@@ -1943,11 +2098,67 @@ export class ClaudeCompactionEnforcer {
     return undefined;
   }
 
+  /** Detect whether the native runtime compacted BEFORE OpenRig submitted `/compact`, disarm `/compact`, and queue recovery. */
+  private detectAndHandleEarlyNativeCompaction(
+    input: Pick<EnforcerInput, "sessionName" | "transcriptPath" | "sessionId">,
+    attempt: PreparationAttempt,
+  ): boolean {
+    if (!this.spec.detectNativeCompactionBeforePrep) return false;
+    if (attempt.compact !== "not_sent" || attempt.compactInFlight) return false;
+    if (attempt.status !== "waiting" && attempt.status !== "sending") return false;
+    const session = input.sessionName;
+    const record = this.records.get(session)?.record;
+    const transcriptPath = input.transcriptPath ?? this.transcriptPaths.get(session) ?? record?.compactTranscriptPath ?? null;
+    const sessionId = attempt.sessionId ?? input.sessionId ?? null;
+    const sinceMs = attempt.startedAt ?? record?.startedAt ?? record?.updatedAt ?? 0;
+    const detected = this.spec.detectNativeCompactionBeforePrep({ transcriptPath, sinceMs, sessionId });
+    if (!detected.compacted) return false;
+    const inspection = this.spec.inspectDurableRecap?.({
+      sessionName: session,
+      mapPath: attempt.mapPath,
+      marker: attempt.marker,
+      settingsStore: this.settingsStore,
+    }) ?? { path: attempt.mapPath, exists: false, matchesAttempt: false };
+    const info: EarlyNativeCompactionInfo = {
+      attemptId: attempt.attemptId,
+      observedAt: new Date(detected.observedAt).toISOString(),
+      recapPath: inspection.path,
+      recapPresent: inspection.exists,
+      detail: inspection.exists
+        ? (inspection.matchesAttempt
+          ? `${this.spec.runtimeLabel} compacted natively after this attempt's durable recap was published, before OpenRig submitted /compact.`
+          : `${this.spec.runtimeLabel} compacted natively before managed preparation completed; recovering with the latest durable recap and live queue state.`)
+        : `${this.spec.runtimeLabel} compacted natively before managed preparation completed and no readable durable recap was found (${inspection.detail ?? "missing"}).`,
+    };
+    this.earlyNativeCompaction.set(session, info);
+    attempt.status = "compact-sent";
+    this.awaitingCompactSignal.delete(session);
+    this.lateCompactSignal.delete(session);
+    this.owePostCompactRestore(session, attempt, undefined);
+    this.persist(session, attempt.attemptId, {
+      phase: this.firstPostCompactStage,
+      compactSignalSeenAt: detected.observedAt,
+      compactConfirmedBy: "transcript",
+      nativeCompactedBeforePrep: info,
+      ...(transcriptPath ? { compactTranscriptPath: transcriptPath } : {}),
+    });
+    if (this.onNativeCompactedBeforePrep) {
+      void Promise.resolve().then(() => this.onNativeCompactedBeforePrep!(session, info)).catch((error) => {
+        console.warn("[compaction] early native compaction notice failed", {
+          sessionName: session,
+          attemptId: attempt.attemptId,
+          errorClass: error instanceof Error ? error.name : typeof error,
+        });
+      });
+    }
+    return true;
+  }
+
   /** Apply an accepted sample's identity and dip bookkeeping even while typing is paused. */
   private observeAutoCompact(input: EnforcerInput): EnforcerOutcome | undefined {
-    if (input.runtime !== "claude-code") return { triggered: false, reason: "runtime_filter" };
+    if (input.runtime !== this.spec.runtime) return { triggered: false, reason: "runtime_filter" };
     if (input.usedPercentage == null) return { triggered: false, reason: "no_usage_data" };
-    const policy = this.settingsStore.resolveClaudeCompactionPolicy();
+    const policy = this.resolvePolicy();
     if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
     // An owed restore takes precedence over usage bookkeeping, as in the writing phase.
     if (this.pendingPostCompactRestore.has(input.sessionName)) return this.observePendingStageIdentity(input);
@@ -1956,6 +2167,9 @@ export class ClaudeCompactionEnforcer {
     // whose conversation reads unknown must not compact with it.
     // A conversation that reads unknown on either side is not a mismatch.
     const armed = this.pendingPreCompactPrep.get(input.sessionName);
+    if (armed && this.detectAndHandleEarlyNativeCompaction(input, armed)) {
+      return { triggered: false, reason: "early_native_compaction" };
+    }
     // A request that never went out was made in no conversation: the attempt takes the sample's, and only a request
     // delivered (or possibly delivered) in another conversation stops it.
     if (armed?.mode === "automatic" && armed.status === "sending" && armed.delivery === "not_sent"
@@ -2002,14 +2216,14 @@ export class ClaudeCompactionEnforcer {
   }
 
   private async maybeAutoCompactUnchecked(input: EnforcerInput): Promise<EnforcerOutcome> {
-    if (input.runtime !== "claude-code") {
+    if (input.runtime !== this.spec.runtime) {
       return { triggered: false, reason: "runtime_filter" };
     }
     if (input.usedPercentage == null) {
       return { triggered: false, reason: "no_usage_data" };
     }
 
-    const policy = this.settingsStore.resolveClaudeCompactionPolicy();
+    const policy = this.resolvePolicy();
     // Defense in depth: the CLI + daemon set() paths reject invalid
     // threshold values, but a hand-edited ~/.openrig/config.json could
     // still inject 0, 101, NaN, or a non-integer. The enforcer treats
@@ -2080,15 +2294,23 @@ export class ClaudeCompactionEnforcer {
       const delayed = this.liveConversationDelay(input.sessionName, policy);
       if (delayed) return delayed;
       attempt = this.beginPreparation(input, "automatic");
-      if (attempt.status === "stopped") return { triggered: false, reason: attempt.reason === "preparation_directory_unavailable" ? attempt.reason : "occupant_generation_unavailable" };
+      if (attempt.status === "stopped") {
+        return {
+          triggered: false,
+          reason: attempt.reason === "preparation_directory_unavailable" || attempt.reason === "conversation_identity_unknown"
+            ? attempt.reason
+            : "occupant_generation_unavailable",
+        };
+      }
     }
     if (attempt.status === "sending") {
       await this.deliverPreparation(input, attempt);
       const current = this.pendingPreCompactPrep.get(input.sessionName);
       return current === attempt && current?.status === "waiting" && current.delivery === "delivered"
-        ? { triggered: true } : { triggered: false, reason: "send_failed" };
+        ? { triggered: true }
+        : { triggered: false, reason: current === attempt && current?.status === "sending" && this.spec.requireIdleForPreparation ? "waiting_for_idle" : "send_failed" };
     }
-    if (attempt.delivery === "pending" || !this.mapReady(attempt)) return { triggered: false, reason: "preparation_pending" };
+    if (attempt.delivery === "pending" || !this.mapReady(attempt, false, input.sessionId)) return { triggered: false, reason: "preparation_pending" };
     // A held map that usage has outgrown retires; the next idle window prepares afresh (#2682).
     if (attempt.prepared && attempt.mapUsedPercentage !== undefined
       && input.usedPercentage - attempt.mapUsedPercentage >= PREPARED_MAP_MAX_GROWTH_PERCENT) {
@@ -2269,7 +2491,7 @@ export class ClaudeCompactionEnforcer {
       || stage === "preparing" || stage === "compact-sent" || stage === "restore-sent") {
       return { triggered: false, stage: "skipped-or-failed", reason: "already_in_progress" };
     }
-    if (input.runtime !== "claude-code") return this.recordManualFailure(input.sessionName, "runtime_filter");
+    if (input.runtime !== this.spec.runtime) return this.recordManualFailure(input.sessionName, "runtime_filter");
     // The preparation prompt cannot be written to such a seat either, so the whole attempt is refused up front.
     if (this.paneUnknownProtected(input.sessionName)) return this.recordManualFailure(input.sessionName, "pane_unknown_protected");
     const actor = opts.actor ?? { source: "caller" as const, session: null };
@@ -2310,7 +2532,17 @@ export class ClaudeCompactionEnforcer {
     // While the map is written, one bounded reading every MANUAL_SEAT_READ_INTERVAL_MS, never one per map check. The first
     // comes an interval after delivery: a reading taken as the preparation turn starts tells nothing.
     let nextRead = this.now() + MANUAL_SEAT_READ_INTERVAL_MS;
-    while (attempt.status === "waiting" && !opts.skipMap && !this.mapReady(attempt)) {
+    while (attempt.status === "waiting" && !opts.skipMap && !this.mapReady(attempt, false, input.sessionId)) {
+      if (this.detectAndHandleEarlyNativeCompaction(input, attempt)) {
+        this.setManualStage(input.sessionName, "compact-sent", "early_native_compaction", opts.operatorInitiated === true);
+        return {
+          triggered: false,
+          stage: "skipped-or-failed",
+          reason: "early_native_compaction",
+          restoreOwed: true,
+          preparation: { attemptId: attempt.attemptId, mapPath: attempt.mapPath, delivery: attempt.delivery, compact: attempt.compact },
+        };
+      }
       const remaining = attempt.deadlineAt! - this.now();
       if (remaining > 0 && this.now() >= nextRead) {
         let reading;
@@ -2336,7 +2568,7 @@ export class ClaudeCompactionEnforcer {
         // The wait can run to the deadline. Each reading it completes reaches the attempt as it lands, so a --state read or
         // deadline reconciliation during the wait never takes an answered prompt for a current one.
         try { idle = await this.sessionTransport.waitUntilIdle(input.sessionName, remaining, attempt.controller.signal,
-          { allowDraft: true, onObservation: (activity) => observe({ ok: false, activity }) }); }
+          { ...(this.spec.requireEmptyComposerForCompact ? {} : { allowDraft: true as const }), onObservation: (activity) => observe({ ok: false, activity }) }); }
         catch { idle = { ok: false, reason: "transport_unavailable" }; }
         observe(idle);
         this.reconcilePreparations();
@@ -2349,6 +2581,16 @@ export class ClaudeCompactionEnforcer {
         const reason = attempt.reason ?? (idle.ok ? "preparation_incomplete"
           : idle.reason === "wait_for_idle_timeout" ? expired() : idle.reason);
         return failed(reason);
+      }
+      if (this.detectAndHandleEarlyNativeCompaction(input, attempt)) {
+        this.setManualStage(input.sessionName, "compact-sent", "early_native_compaction", opts.operatorInitiated === true);
+        return {
+          triggered: false,
+          stage: "skipped-or-failed",
+          reason: "early_native_compaction",
+          restoreOwed: true,
+          preparation: { attemptId: attempt.attemptId, mapPath: attempt.mapPath, delivery: attempt.delivery, compact: attempt.compact },
+        };
       }
       compact = await this.sendPreparedCompact(input, attempt, opts.skipMap === true);
       // The seat wasn't idle at the send after all (its preparation turn reached a prompt, or did more work): nothing was
@@ -2374,16 +2616,20 @@ export class ClaudeCompactionEnforcer {
     const attemptId = randomUUID();
     this.restoreUptake.delete(input.sessionName); // a new attempt replaces the last one's uptake check
     this.noticeDebtEnded({ sessionName: input.sessionName, reason: "attempt_superseded", attemptId });
-    const policy = this.settingsStore.resolveClaudeCompactionPolicy();
+    const policy = this.resolvePolicy();
     const preparationRoot = policy.preparationRoot || null;
     const fallbackMapPath = path.join(this.openrigHome, "compaction", "preparation", sanitizeSessionKey(input.sessionName), attemptId, "RESTORE-MAP.md");
     const occupantGeneration = this.resolveOccupantGeneration?.(input.sessionName)
       ?? this.sessionTransport.deliveryGuard?.maybeTarget(input.sessionName)?.occupant ?? null;
+    const marker = this.spec.buildMarker
+      ? this.spec.buildMarker({ attemptId, sessionName: input.sessionName, occupantGeneration, sessionId: input.sessionId ?? null })
+      : `<!-- openrig-compaction-complete ${JSON.stringify({ attemptId, session: input.sessionName, occupantGeneration })} -->`;
     const attempt: PreparationAttempt = {
+      sessionName: input.sessionName,
       policyActor, attemptId, occupantGeneration, mode, startedAt, status: "sending", delivery: "pending", compact: "not_sent", sends: 0,
       deadlineAt: mode === "manual" ? startedAt + this.manualPrepWaitMs : null,
       mapPath: preparationRoot ? path.join(preparationRoot, sanitizeSessionKey(input.sessionName), attemptId, "RESTORE-MAP.md") : fallbackMapPath,
-      marker: `<!-- openrig-compaction-complete ${JSON.stringify({ attemptId, session: input.sessionName, occupantGeneration })} -->`,
+      marker,
       policyWasEnabled: policy.enabled,
       preparationRoot,
       controller: new AbortController(),
@@ -2404,10 +2650,31 @@ export class ClaudeCompactionEnforcer {
     this.pendingPreCompactPrep.set(input.sessionName, attempt);
     this.stranded.delete(input.sessionName);
     this.unconfirmed.delete(input.sessionName);
+    this.earlyNativeCompaction.delete(input.sessionName);
+    this.missingRecap.delete(input.sessionName);
     // A map cannot satisfy an unknown occupant. Keep the failed attempt visible and
     // disarmed; explicit skip-map still bypasses only the artifact prerequisite.
     if (occupantGeneration === null && !skipMap) this.stopPreparation(input.sessionName, "occupant_generation_unavailable");
-    if (skipMap && preparationRoot) { this.startRecord(input.sessionName, attempt); return attempt; }
+    if (attempt.status !== "stopped" && this.spec.requireConversationIdForPreparation && !skipMap && !input.sessionId) {
+      this.stopPreparation(input.sessionName, "conversation_identity_unknown");
+    }
+    if (skipMap && preparationRoot) {
+      attempt.recordFile = path.join(path.dirname(attempt.mapPath), COMPACTION_RECORD_FILE);
+      if (this.spec.resolvePreparationArtifact) {
+        const resolved = this.spec.resolvePreparationArtifact({
+          sessionName: input.sessionName,
+          attemptId,
+          attemptDir: path.dirname(attempt.mapPath),
+          openrigHome: this.openrigHome,
+          settingsStore: this.settingsStore,
+        });
+        resolved.ensureReady?.();
+        attempt.mapPath = resolved.artifactPath;
+        attempt.draftPath = resolved.draftPath;
+      }
+      this.startRecord(input.sessionName, attempt);
+      return attempt;
+    }
     if (attempt.status !== "stopped" && (preparationRoot || (input.cwd && path.isAbsolute(input.cwd)))) {
       // An explicit root can be outside a workspace denied by Claude file permissions.
       // The daemon cannot prove those permissions; the operator grants access to this root.
@@ -2453,12 +2720,45 @@ export class ClaudeCompactionEnforcer {
       try { fs.mkdirSync(path.dirname(fallbackMapPath), { recursive: true }); }
       catch { /* Retain the existing path and deadline if the directory cannot be prepared. */ }
     }
-    if (attempt.status !== "stopped") this.startRecord(input.sessionName, attempt);
+    if (attempt.status !== "stopped") {
+      const attemptDir = path.dirname(attempt.mapPath);
+      attempt.recordFile = path.join(attemptDir, COMPACTION_RECORD_FILE);
+      if (this.spec.resolvePreparationArtifact) {
+        const resolved = this.spec.resolvePreparationArtifact({
+          sessionName: input.sessionName,
+          attemptId,
+          attemptDir,
+          openrigHome: this.openrigHome,
+          settingsStore: this.settingsStore,
+        });
+        resolved.ensureReady?.();
+        attempt.mapPath = resolved.artifactPath;
+        attempt.draftPath = resolved.draftPath;
+      }
+      this.startRecord(input.sessionName, attempt);
+    }
     return attempt;
   }
 
-  private mapReady(attempt: PreparationAttempt, publish = false): boolean {
+  private mapReady(attempt: PreparationAttempt, publish = false, currentSessionId?: string | null): boolean {
     if (attempt.occupantGeneration === null) return false;
+    if (this.spec.checkPreparationReady) {
+      const sessionName = attempt.sessionName
+        ?? [...this.pendingPreCompactPrep.entries()].find(([, value]) => value === attempt)?.[0];
+      if (!sessionName) return false;
+      const ready = this.spec.checkPreparationReady({
+        sessionName,
+        attemptId: attempt.attemptId,
+        occupantGeneration: attempt.occupantGeneration,
+        mapPath: attempt.mapPath,
+        marker: attempt.marker,
+        sessionId: attempt.sessionId ?? null,
+        currentSessionId,
+        publish,
+      });
+      if (ready) this.noteMapReady(attempt);
+      return ready;
+    }
     const complete = (file: string) => {
       try { return fs.readFileSync(file, "utf8").trimEnd().endsWith(attempt.marker); }
       catch { return false; }
@@ -2491,19 +2791,47 @@ export class ClaudeCompactionEnforcer {
     attempt.sends++;
     // Mark waiting BEFORE the await: concurrent polls cannot replay an in-flight delivery.
     attempt.status = "waiting";
-    const policy = this.settingsStore.resolveClaudeCompactionPolicy();
-    // After an ended attempt, the replacement request goes only to a seat the send itself reads idle (a live pane read),
-    // within the /compact send's short wait, so a turn that began after the gate's idle read gets no request (#2682).
-    const idleGate = attempt.afterEnded !== undefined ? { waitForIdleMs: this.compactSendIdleWaitMs + CAPTURE_READABLE_BUDGET_MS, readinessFromPaneOnly: true } : {};
+    const policy = this.resolvePolicy();
+    // After an ended attempt (or for runtimes where sending into a running turn interrupts/redirects it),
+    // the preparation request goes only to an idle seat with no pending permission prompt.
+    const idleGate = attempt.afterEnded !== undefined
+      ? { waitForIdleMs: this.compactSendIdleWaitMs + CAPTURE_READABLE_BUDGET_MS, readinessFromPaneOnly: true }
+      : this.spec.requireIdleForPreparation
+        ? {
+          waitForIdleMs: attempt.mode === "manual" && attempt.deadlineAt !== null
+            ? Math.max(1, Math.min(this.compactSendIdleWaitMs + CAPTURE_READABLE_BUDGET_MS, attempt.deadlineAt - this.now()))
+            : CAPTURE_READABLE_BUDGET_MS,
+          readinessFromPaneOnly: true,
+        }
+        : {};
     let prep;
     let marked = false;
     try {
-      const composed = composeManagedCompactCommand({ compactInstruction: attempt.compactInstruction, mapPath: attempt.mapPath });
-      const send = () => this.sessionTransport.send(input.sessionName, buildPreCompactPrepPrompt({
-        overflowCompactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
-        usedPercentage: input.usedPercentage ?? null, sampledAt: input.sampledAt ?? null, thresholdPercent: policy.thresholdPercent,
-        preCompactInstruction: policy.preCompactInstruction, preparation: attempt, constructedAt: this.now(),
-      }), { openrigNotice: true, allowDraftWhileIdle: true, ...idleGate, beforeWrite: () => {
+      const compose = this.spec.composeCompactCommand ?? composeManagedCompactCommand;
+      const composed = compose({ compactInstruction: attempt.compactInstruction, mapPath: attempt.mapPath });
+      const prepPrompt = this.spec.buildPrepPrompt
+        ? this.spec.buildPrepPrompt({
+          sessionName: input.sessionName,
+          usedPercentage: input.usedPercentage ?? null,
+          sampledAt: input.sampledAt ?? null,
+          thresholdPercent: policy.thresholdPercent,
+          preCompactInstruction: policy.preCompactInstruction,
+          overflowCompactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
+          attemptId: attempt.attemptId,
+          mapPath: attempt.mapPath,
+          draftPath: attempt.draftPath,
+          marker: attempt.marker,
+          mode: attempt.mode,
+          deadlineAt: attempt.deadlineAt,
+          constructedAt: this.now(),
+          sessionId: attempt.sessionId ?? input.sessionId ?? null,
+        })
+        : buildPreCompactPrepPrompt({
+          overflowCompactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
+          usedPercentage: input.usedPercentage ?? null, sampledAt: input.sampledAt ?? null, thresholdPercent: policy.thresholdPercent,
+          preCompactInstruction: policy.preCompactInstruction, preparation: attempt, constructedAt: this.now(),
+        });
+      const send = () => this.sessionTransport.send(input.sessionName, prepPrompt, { openrigNotice: true, allowDraftWhileIdle: true, ...idleGate, beforeWrite: () => {
         this.reconcilePreparations();
         if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.controller.signal.aborted || attempt.status === "stopped")
           throw new DeliveryGuardError("preparation_stopped", "This compaction attempt ended before preparation input.");
@@ -2541,6 +2869,13 @@ export class ClaudeCompactionEnforcer {
     if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.controller.signal.aborted) return;
     if (notSent) {
       attempt.status = "sending";
+      const idleDeferred = this.spec.requireIdleForPreparation === true && attempt.mode === "automatic"
+        && (prep?.reason === "wait_for_idle_timeout" || prep?.reason === "target_needs_input");
+      if (idleDeferred) {
+        attempt.sends = Math.max(0, attempt.sends - 1);
+        this.persist(input.sessionName, attempt.attemptId, { sends: attempt.sends });
+        return;
+      }
       if (attempt.sends >= PREP_SEND_ATTEMPTS_MAX || attempt.mode === "manual") this.stopPreparation(input.sessionName, prep?.reason ?? "send_failed");
       return;
     }
@@ -2557,9 +2892,10 @@ export class ClaudeCompactionEnforcer {
       this.checkAttemptPolicy(input, attempt);
       if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.status !== "waiting" || attempt.controller.signal.aborted)
         throw new DeliveryGuardError(attempt.reason ?? "preparation_stopped", "Compaction preparation ended; no further input is authorized.");
-      if (!skipMap && !this.mapReady(attempt, true)) throw new DeliveryGuardError("preparation_incomplete", "This attempt's restore map is incomplete; /compact was not submitted.");
+      if (!skipMap && !this.mapReady(attempt, true, input.sessionId)) throw new DeliveryGuardError("preparation_incomplete", "This attempt's restore map is incomplete; /compact was not submitted.");
     };
-    const composed = composeManagedCompactCommand({ compactInstruction: attempt.compactInstruction, mapPath: skipMap ? null : attempt.mapPath });
+    const compose = this.spec.composeCompactCommand ?? composeManagedCompactCommand;
+    const composed = compose({ compactInstruction: attempt.compactInstruction, mapPath: skipMap ? null : attempt.mapPath });
     // Whatever the command could not carry, the restore request carries instead. An explicitly
     // selected preparation root also keeps its exact map in that request, even when the command fit it.
     const carry: RestoreCarry | undefined = skipMap || attempt.preparationRoot !== null || !composed.mapPathInCommand || !composed.instructionInCommand ? {
@@ -2579,6 +2915,15 @@ export class ClaudeCompactionEnforcer {
         attempt.compactWriteAt = this.now();
         // #5053: the transcript this /compact goes into; a stale-sample poll carries none, so the seat's known path is kept.
         const transcriptPath = input.transcriptPath ?? this.transcriptPaths.get(input.sessionName);
+        this.spec.onBeforeCompactWrite?.({
+          sessionName: input.sessionName,
+          attemptId: attempt.attemptId,
+          mapPath: attempt.mapPath,
+          sessionId: attempt.sessionId ?? input.sessionId ?? null,
+          transcriptPath: transcriptPath ?? null,
+          openrigHome: this.openrigHome,
+          policy: this.resolvePolicy(),
+        });
         this.persist(input.sessionName, attempt.attemptId, { compactSending: true, compactWriteAt: attempt.compactWriteAt, restoreCarry: carry, operatorInitiated,
           ...(transcriptPath ? { compactTranscriptPath: transcriptPath } : {}) });
       }
@@ -2590,8 +2935,11 @@ export class ClaudeCompactionEnforcer {
       // any more, and a capped wait would discard every idle read that ends after it, so the window would never open.
       // Idle comes from a live pane read: the newest hook can predate the rest of the preparation turn.
       const idleWait = this.compactSendIdleWaitMs + CAPTURE_READABLE_BUDGET_MS;
+      const draftPolicy = this.spec.requireEmptyComposerForCompact
+        ? { preserveInput: true as const }
+        : { allowDraftWhileIdle: true as const };
       return this.sessionTransport.send(input.sessionName, composed.command,
-        { openrigNotice: true, allowDraftWhileIdle: true, beforeWrite, ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true } : {}) });
+        { openrigNotice: true, ...draftPolicy, beforeWrite, ...(attempt.deadlineAt !== null ? { waitForIdleMs: attempt.prepared ? idleWait : Math.max(1, Math.min(idleWait, this.compactDeadline(attempt)! - this.now())), readinessFromPaneOnly: true } : {}) });
     };
     let result: Pick<SendResult, "ok" | "reason" | "outcome" | "sent" | "inputPhase" | "activity" | "heldInputBox" | "inputReadFailure">;
     let guardRefused = false;
@@ -2625,7 +2973,8 @@ export class ClaudeCompactionEnforcer {
       // same map instead of stopped and asked for again after the retry cooldown (#2682).
       // Explicit global draft refusal is reported by the idle preflight, before a draft_* input exception.
       const policyDraftHold = result.reason === "target_needs_input" && result.activity?.reason === "prompt_draft"
-        && result.activity.evidenceSource === "pane_heuristic" && (result.heldInputBox === "typed" || result.heldInputBox === "typed-with-suggestion");
+        && result.activity.evidenceSource === "pane_heuristic"
+        && (this.spec.requireEmptyComposerForCompact === true || result.heldInputBox === "typed" || result.heldInputBox === "typed-with-suggestion");
       const windowReason = policyDraftHold ? "draft_input_busy" : result.reason;
       if (notSent && typeof windowReason === "string" && HOLD_REASONS.has(windowReason) && this.holdPrepared(input.sessionName, attempt, windowReason)) {
         return { ok: false, reason: PREPARED_AWAITING_WINDOW };
@@ -2658,7 +3007,7 @@ export class ClaudeCompactionEnforcer {
     if (attempt.controller.signal.aborted) return { ok: false, reason: attempt.reason };
     attempt.status = "compact-sent";
     this.owePostCompactRestore(input.sessionName, attempt, carry);
-    this.persist(input.sessionName, attempt.attemptId, { phase: "turn_boundary", restoreCarry: carry, operatorInitiated, compactSubmitted: true });
+    this.persist(input.sessionName, attempt.attemptId, { phase: this.firstPostCompactStage, restoreCarry: carry, operatorInitiated, compactSubmitted: true });
     // #3389: the write was accepted, which says nothing about the seat having compacted: Claude Code holds a /compact
     // behind the turn it is running. The first step waits for the seat's own report of its compaction.
     if (this.compactSignalSince && attempt.compactWriteAt !== undefined) {
@@ -2696,7 +3045,7 @@ export class ClaudeCompactionEnforcer {
     const now = this.now();
     if (now - wait.writeAt < this.compactSignalWaitMs) return "pending";
     if (evidence.state === "ran_without_boundary" && now - evidence.observedAt < this.compactRunGraceMs) return "pending";
-    if (evidence.state === "not_run" && now < wait.writeAt + this.lateCompactSignalWatchMs) return "pending";
+    if (evidence.state === "not_run" && this.spec.waitOnNotRunAfterSignalTimeout !== false && now < wait.writeAt + this.lateCompactSignalWatchMs) return "pending";
     this.failCompactWithoutBoundary(session, wait, evidence);
     return "failed";
   }
@@ -2726,6 +3075,10 @@ export class ClaudeCompactionEnforcer {
     const wait = this.awaitingCompactSignal.get(session);
     if (wait && !wait.transcriptPath) {
       wait.transcriptPath = path;
+      this.persistStageFields(session, { compactTranscriptPath: path });
+    }
+    const activeRecord = this.records.get(session);
+    if (this.spec.detectNativeCompactionBeforePrep && activeRecord?.record.phase === "preparing" && !activeRecord.record.compactTranscriptPath) {
       this.persistStageFields(session, { compactTranscriptPath: path });
     }
     const watch = this.lateCompactSignal.get(session);
@@ -2769,11 +3122,21 @@ export class ClaudeCompactionEnforcer {
     if (manual?.stage === "compact-sent") this.setManualStage(session, "skipped-or-failed", "no_compact_boundary", manual.operatorInitiated);
     this.triggeredAboveThreshold.delete(session);
     this.postCompactRestoreCooldownUntil.set(session, now + this.postCompactRestoreCooldownMs);
-    this.unconfirmed.set(session, unconfirmedCompaction({ session, attemptId: wait.attemptId, mode: holder?.record.mode ?? "automatic", writeAt: wait.writeAt,
+    const receipt = unconfirmedCompaction({ session, attemptId: wait.attemptId, mode: holder?.record.mode ?? "automatic", writeAt: wait.writeAt,
       endedAt: now, evidence: evidence.state, evidenceDetail: evidence.state === "unknown" ? evidence.detail : undefined,
       lateWatchUntil: now < until ? until : undefined, retryAfter: now + this.postCompactRestoreCooldownMs,
-      mapPath: holder ? restoreMapOf(holder.record) : undefined }));
+      mapPath: holder ? restoreMapOf(holder.record) : undefined });
+    this.unconfirmed.set(session, receipt);
     if (holder) this.unconfirmedHolder.set(session, holder); else this.unconfirmedHolder.delete(session);
+    if (this.onUnconfirmedCompaction) {
+      void Promise.resolve().then(() => this.onUnconfirmedCompaction!(session, receipt)).catch((error) => {
+        console.warn("[compaction] unconfirmed compaction notice failed", {
+          sessionName: session,
+          attemptId: wait.attemptId,
+          errorClass: error instanceof Error ? error.name : typeof error,
+        });
+      });
+    }
   }
 
   /** #5053: the seat's last /compact with no confirmed compaction, or null. */
@@ -2868,9 +3231,9 @@ export class ClaudeCompactionEnforcer {
     if (watch.record) this.records.set(session, watch.record);
     this.lastAutoCompactAt.set(session, this.now());
     this.triggeredAboveThreshold.add(session);
-    this.pendingPostCompactRestore.set(session, "turn_boundary");
+    this.pendingPostCompactRestore.set(session, this.firstPostCompactStage);
     this.pendingStageGeneration.set(session, watch.generation);
-    this.persistStageFields(session, { phase: "turn_boundary", reason: undefined, compactSignalSeenAt: seenAt, lateSignalWatchUntil: undefined,
+    this.persistStageFields(session, { phase: this.firstPostCompactStage, reason: undefined, compactSignalSeenAt: seenAt, lateSignalWatchUntil: undefined,
       ...(signal ? {} : { compactConfirmedBy: "transcript" as const }) });
   }
 
@@ -2886,7 +3249,7 @@ export class ClaudeCompactionEnforcer {
       if (record.lateSignalWatchUntil !== undefined) {
         this.lateCompactSignal.set(session, { ...base, until: record.lateSignalWatchUntil, carry: record.restoreCarry, record: holder });
       }
-    } else if (phase === "turn_boundary" && !uncertain) {
+    } else if (phase === this.firstPostCompactStage && !uncertain) {
       this.awaitingCompactSignal.set(session, base);
     }
   }
@@ -2898,7 +3261,7 @@ export class ClaudeCompactionEnforcer {
     const watch = this.lateCompactSignal.get(session);
     if (!watch) return;
     let enabled = false;
-    try { enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled; } catch { /* unreadable policy: owes nothing now */ }
+    try { enabled = this.resolvePolicy().enabled; } catch { /* unreadable policy: owes nothing now */ }
     if (enabled || watchedOperatorRequest(watch, this.manualCompactionState.get(session))) this.reseedFromLateCompactSignal(session);
   }
 
@@ -2935,6 +3298,7 @@ export class ClaudeCompactionEnforcer {
   /** Start the uptake check for an attempt that just reached `done`. Only a map that doesn't exist (a --skip-map attempt
    *  has none to write the note beside) skips it; a map whose stat fails is still checked, from when it was ready. */
   private watchRestoreUptake(session: string, record: CompactionRecord | undefined): void {
+    if (this.spec.watchRestoreUptakeFile === false) return;
     if (!record?.doneAt || record.uptakeCancelledAt !== undefined) return;
     let since = record.mapReadyAt ?? 0;
     try { since = fs.statSync(record.mapPath).mtimeMs; } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; }
@@ -3009,7 +3373,7 @@ export class ClaudeCompactionEnforcer {
     this.triggeredAboveThreshold.add(sessionName);
     this.endLiveConversationEpisode(sessionName);
     this.lastEnded.delete(sessionName);
-    this.pendingPostCompactRestore.set(sessionName, "turn_boundary");
+    this.pendingPostCompactRestore.set(sessionName, this.firstPostCompactStage);
     this.pendingStageGeneration.set(sessionName, attempt.occupantGeneration);
   }
 
@@ -3045,7 +3409,7 @@ export class ClaudeCompactionEnforcer {
       if (!held.holder.dirty) this.unsavedCancels.delete(file);
     }
     if (this.pendingPreCompactPrep.size === 0) return;
-    const enabled = this.settingsStore.resolveClaudeCompactionPolicy().enabled;
+    const enabled = this.resolvePolicy().enabled;
     for (const [session, attempt] of this.pendingPreCompactPrep) {
       if (attempt.status === "stopped" || attempt.status === "compact-sent") continue;
       const generation = this.resolveOccupantGeneration?.(session)
@@ -3101,10 +3465,10 @@ export class ClaudeCompactionEnforcer {
     const previous = this.records.get(sessionName)?.record;
     const preparationFailures = attempt.mode === "automatic" && previous?.occupantGeneration === attempt.occupantGeneration
       ? previous?.preparationFailures : undefined;
-    this.records.set(sessionName, { file: path.join(path.dirname(attempt.mapPath), COMPACTION_RECORD_FILE), record: {
+    this.records.set(sessionName, { file: attempt.recordFile ?? path.join(path.dirname(attempt.mapPath), COMPACTION_RECORD_FILE), record: {
       daemon: this.daemonInstance, attemptId: attempt.attemptId, session: sessionName, occupantGeneration: attempt.occupantGeneration, mode: attempt.mode,
       phase: "preparing", startedAt: attempt.startedAt, admittedOrder: this.nextEventOrder(), delivery: attempt.delivery, deadlineAt: attempt.deadlineAt, sends: attempt.sends, preparationFailures,
-      mapPath: attempt.mapPath, marker: attempt.marker, compactInstruction: attempt.compactInstruction,
+      mapPath: attempt.mapPath, ...(attempt.draftPath ? { draftPath: attempt.draftPath } : {}), marker: attempt.marker, compactInstruction: attempt.compactInstruction,
       preparationRoot: attempt.preparationRoot, ...(attempt.sessionId ? { sessionId: attempt.sessionId } : {}),
       ...(attempt.afterEnded !== undefined ? { afterEnded: attempt.afterEnded, afterEndedSessionId: attempt.afterEndedSessionId ?? null } : {}),
       updatedAt: this.now(),
@@ -3167,7 +3531,7 @@ export class ClaudeCompactionEnforcer {
    */
   recoverAfterRestart(input: { sessionName: string; cwd?: string | null; runtime: string | null }, preparationRoot: string | null): void {
     const session = input.sessionName;
-    if (input.runtime !== "claude-code" || this.recovered.has(session)) return;
+    if (input.runtime !== this.spec.runtime || this.recovered.has(session)) return;
     this.recovered.add(session);
     if (!this.liveConversation.has(session)) this.recoverLiveConversationDue(session);
     if (this.pendingPreCompactPrep.has(session) || this.pendingPostCompactRestore.has(session)) return;
@@ -3232,6 +3596,8 @@ export class ClaudeCompactionEnforcer {
     if (record.phase === "done") {
       // #3389: a sequence that went ahead without the seat's report still owes one more if the report comes late.
       if (record.occupantGeneration !== null && live === record.occupantGeneration) {
+        if (record.nativeCompactedBeforePrep) this.earlyNativeCompaction.set(session, record.nativeCompactedBeforePrep);
+        if (record.missingRecap) this.missingRecap.set(session, record.missingRecap);
         this.recoverCompactSignal(session, newest, "done", false);
         // An operator's own request keeps its authority while its watch is kept, as an owed stage does, or a late report
         // would owe nothing when automatic compaction is off.
@@ -3297,7 +3663,7 @@ export class ClaudeCompactionEnforcer {
     const stale = this.now() - record.updatedAt > this.restartRecoveryWindowMs;
     // A /compact whose send had begun, or whose outcome was lost, is never sent again; its restore steps are owed in case it
     // ran. Only the first step reconciles that possible write; later input follows ordinary delivery settings.
-    const phase = (record.phase === "preparing" && record.compactSending) || record.phase === "compact_uncertain" ? "turn_boundary" : record.phase;
+    const phase = (record.phase === "preparing" && record.compactSending) || record.phase === "compact_uncertain" ? this.firstPostCompactStage : record.phase;
     const inFlight = phase !== record.phase;
     if (phase === "preparing") {
       // Its preparation deadline passed long ago; a fresh attempt may begin. A held attempt of this same occupant has no
@@ -3308,6 +3674,9 @@ export class ClaudeCompactionEnforcer {
       if (stale && !heldHere) return;
       this.records.set(session, newest);
       this.pendingPreCompactPrep.set(session, {
+        sessionName: session,
+        recordFile: newest.file,
+        ...(record.draftPath ? { draftPath: record.draftPath } : {}),
         policyActor: { source: "openrig" }, attemptId: record.attemptId, occupantGeneration: record.occupantGeneration,
         // Earlier records lack a start. A later journal update must never renew this attempt's grace.
         startedAt: typeof record.startedAt === "number" && Number.isFinite(record.startedAt) && record.startedAt <= record.updatedAt
@@ -3343,10 +3712,12 @@ export class ClaudeCompactionEnforcer {
       return;
     }
     this.records.set(session, newest);
+    if (record.nativeCompactedBeforePrep) this.earlyNativeCompaction.set(session, record.nativeCompactedBeforePrep);
+    if (record.missingRecap) this.missingRecap.set(session, record.missingRecap);
     this.pendingPostCompactRestore.set(session, phase);
     this.pendingStageGeneration.set(session, record.occupantGeneration);
     if (inFlight || record.uncertainCompact) {
-      if (phase === "turn_boundary") this.afterUncertainCompact.add(session);
+      if (phase === this.firstPostCompactStage) this.afterUncertainCompact.add(session);
       this.persist(session, record.attemptId, { uncertainCompact: true });
     }
     if (record.restoreCarry) this.restoreCarry.set(session, record.restoreCarry);
@@ -3540,7 +3911,8 @@ export class ClaudeCompactionEnforcer {
     this.reconcilePreparations();
     const attempt = this.pendingPreCompactPrep.get(session);
     if (!attempt) return null;
-    const { controller: _controller, sends: _sends, startedAt: _startedAt, policyWasEnabled: _enabled, preparationRoot: _preparationRoot,
+    const { sessionName: _sessionName, recordFile: _recordFile, draftPath: _draftPath,
+      controller: _controller, sends: _sends, startedAt: _startedAt, policyWasEnabled: _enabled, preparationRoot: _preparationRoot,
       compactInstruction: _instruction, stoppedAt: _stoppedAt, cancelled: _cancelled, belowSince: _belowSince,
       compactInFlight: _inFlight, sessionId: _sessionId, afterEnded: _afterEnded,
       afterEndedSessionId: _afterEndedSessionId, ...state } = attempt;
@@ -3584,6 +3956,8 @@ export class ClaudeCompactionEnforcer {
     this.awaitingCompactSignal.delete(sessionName);
     this.lateCompactSignal.delete(sessionName);
     this.unconfirmed.delete(sessionName);
+    this.earlyNativeCompaction.delete(sessionName);
+    this.missingRecap.delete(sessionName);
     this.deferredUnconfirmed.delete(sessionName);
     this.restoreCarry.delete(sessionName);
     this.manualCompactionState.delete(sessionName);

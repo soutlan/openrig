@@ -42,7 +42,7 @@ export function configCategory(entry: ConfigEntry): string {
   if (/^(topology|context|skills|onboarding|health)\./.test(key)) return "context";
   if (/^(ui|terminal)\./.test(key)) return "display";
   if (/^(workflow|queue|policies\.idle_gate_qitem)\./.test(key)) return "waiting";
-  if (/^(recovery|snapshots|policies\.claude_compaction)\./.test(key)) return "recovery";
+  if (/^(recovery|snapshots|policies\.claude_compaction|policies\.codex_compaction)\./.test(key)) return "recovery";
   if (/^(transcripts|feed|retention)\./.test(key)) return "activity";
   if (/^(agents|runtime)\./.test(key)) return "agents";
   return "all"; // Future registry additions remain discoverable without an inventory fork.
@@ -90,6 +90,13 @@ const LABELS: Record<string, string> = {
   "policies.claude_compaction.message_inline": "Restore instruction",
   "policies.claude_compaction.message_file_path": "Restore instruction file",
   "policies.claude_compaction.post_restore_audit_instruction": "Restore audit instruction",
+  "policies.codex_compaction.enabled": "Codex compaction",
+  "policies.codex_compaction.threshold_percent": "Codex compaction threshold",
+  "policies.codex_compaction.pre_compact_instruction": "Codex before compaction instruction",
+  "policies.codex_compaction.compact_instruction": "Codex compaction instruction",
+  "policies.codex_compaction.message_inline": "Codex restore instruction",
+  "policies.codex_compaction.message_file_path": "Codex restore instruction file",
+  "policies.codex_compaction.post_restore_audit_instruction": "Codex restore audit instruction",
   "policies.idle_gate_qitem.scan_interval_seconds": "Idle-gate scan interval",
   "policies.idle_gate_qitem.active_wake_interval_seconds": "Active-wake interval",
   "policies.idle_gate_qitem.opt_in_sessions": "Opt-in sessions",

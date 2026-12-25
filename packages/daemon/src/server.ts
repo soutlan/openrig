@@ -80,6 +80,7 @@ import { transcriptRoutes } from "./routes/transcripts.js";
 import { transportRoutes } from "./routes/transport.js";
 import { compactionRoutes } from "./routes/compaction.js";
 import type { ClaudeCompactionEnforcer } from "./domain/claude-compaction-enforcer.js";
+import type { CompactionEnforcerRegistry } from "./domain/compaction-enforcer-registry.js";
 import { activityRoutes, guestActivityRoutes } from "./routes/activity.js";
 import { askRoutes } from "./routes/ask.js";
 import { wakeResolveRoutes } from "./routes/wake-resolve.js";
@@ -437,7 +438,7 @@ export interface AppDeps {
    * startup.ts and shared with ContextMonitor (same instance, so manual +
    * auto share one back-half state machine — no second restore path).
    */
-  compactionEnforcer?: ClaudeCompactionEnforcer;
+  compactionEnforcer?: ClaudeCompactionEnforcer | CompactionEnforcerRegistry;
   piCompactionService?: import("./domain/pi-compaction-service.js").PiCompactionService;
   /**
    * GHOST-STAGE (e/Class-B) — the canonical OccupantInvalidator, constructed once in startup and

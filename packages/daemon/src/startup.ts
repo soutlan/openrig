@@ -3578,44 +3578,74 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   // the type narrow for downstream consumers).
   const { ContextMonitor } = await import("./domain/context-monitor.js");
   const { ClaudeCompactionEnforcer } = await import("./domain/claude-compaction-enforcer.js");
+  const { CompactionEnforcerRegistry } = await import("./domain/compaction-enforcer-registry.js");
+  const { createCodexCompactionRuntimeSpec } = await import("./domain/codex-compaction-spec.js");
+  const { codexCompactEvidenceSince } = await import("./domain/codex-compact-evidence.js");
+  const {
+    reportCodexEarlyNativeCompaction,
+    reportCodexMissingRecap,
+    reportCodexUnconfirmedCompaction,
+  } = await import("./domain/codex-compaction-notice.js");
   // Who can act on a recovery notice: an agent whose own managed compaction this enforcer records as failing can't.
   // Called only from later polls and notices, after compactionEnforcer (next line) is initialized; a constructor-time call would hit its TDZ.
   const recoveryInability = (session: string): string | null => compactionEnforcer ? recordedRecoveryInability(db, compactionEnforcer, session) : null;
+  const compactionSettingsStore = new ContextPackSettingsStore();
+  const compactionTerminalPolicies = new TerminalPolicyStore(db);
+  const sharedCompactionOpts = {
+    onPreparationFailure: (failure: Parameters<typeof reportPreparationFailure>[2]) => reportPreparationFailure(db, queueRepoInstance, failure, recoveryInability),
+    onHeldNoticesRecheck: (sessionName: string) => recheckHeldNotices(db, queueRepoInstance, sessionName, recoveryInability),
+    onRestoreDeliveryFailure: (failure: Parameters<typeof reportRestoreDeliveryFailure>[2]) => reportRestoreDeliveryFailure(db, queueRepoInstance, failure, { unable: recoveryInability }),
+    onRestoreDeliveryComplete: (receipt: Parameters<typeof reportRestoreDeliveryFailure>[2]) => reportRestoreDeliveryFailure(db, queueRepoInstance, receipt, { completed: true, unable: recoveryInability }),
+    // #3688: a cancel, a new attempt or a replaced occupant settles the notices its debt opened.
+    onCompactionDebtEnded: (ended: Parameters<typeof settleCompactionNotices>[1]) => settleCompactionNotices(queueRepoInstance, ended),
+    terminalPolicies: compactionTerminalPolicies,
+    resolveOccupantGeneration: (sessionName: string) =>
+      sessionRegistry.currentOccupantGenerationForSession(sessionName),
+    lastConversationMessageAt: createLastConversationMessageAt(db, eventBus, {
+      isPerson: (address) => queueRepoInstance.isPersonAddress(address) && !queueRepoInstance.isSharedChannel(address),
+      operatorSession: () => readReceivingAgentSetting().session ?? KERNEL_OPERATOR_SESSION,
+      addresses: (sessionName) => sessionRegistry.sessionAddresses(sessionName),
+    }),
+    onPostRestoreComplete: (receipt: Parameters<typeof recordManagedWidthReceipt>[0]) => {
+      recordManagedWidthReceipt(
+        receipt,
+        watchdogJobsRepoInstance,
+        watchdogHistoryLogInstance,
+      );
+    },
+  };
   const compactionEnforcer = deps.sessionTransport
-    ? new ClaudeCompactionEnforcer(
-        new ContextPackSettingsStore(),
-        deps.sessionTransport,
-        // GHOST-STAGE (b): resolve the LIVE occupant generation (atom-B tenure ledger) for a session
-        // so a stage minted by a retired generation is refused for the successor. null = UNKNOWN → the
-        // gate is inert (never compares a stale generation as if live).
-        {
-          onPreparationFailure: (failure) => reportPreparationFailure(db, queueRepoInstance, failure, recoveryInability),
-          onHeldNoticesRecheck: (sessionName) => recheckHeldNotices(db, queueRepoInstance, sessionName, recoveryInability),
-          onRestoreDeliveryFailure: (failure) => reportRestoreDeliveryFailure(db, queueRepoInstance, failure, { unable: recoveryInability }),
-          onRestoreDeliveryComplete: (receipt) => reportRestoreDeliveryFailure(db, queueRepoInstance, receipt, { completed: true, unable: recoveryInability }),
-          onRestoreUptakeUnknown: (unknown) => reportRestoreUptakeUnknown(db, queueRepoInstance, unknown, recoveryInability),
-          // #3688: a cancel, a new attempt or a replaced occupant settles the notices its debt opened.
-          onCompactionDebtEnded: (ended) => settleCompactionNotices(queueRepoInstance, ended),
-          terminalPolicies: new TerminalPolicyStore(db),
-          resolveOccupantGeneration: (sessionName) =>
-            sessionRegistry.currentOccupantGenerationForSession(sessionName),
-          // #3389: the post-compaction steps wait for the seat's own SessionStart(compact) report, as the daemon recorded it.
-          compactSignalSince: (sessionName, sinceMs, generation) =>
-            agentActivityStore.findCompactSessionStart({ sessionName, sinceMs, generation }),
-          lastConversationMessageAt: createLastConversationMessageAt(db, eventBus, {
-            isPerson: (address) => queueRepoInstance.isPersonAddress(address) && !queueRepoInstance.isSharedChannel(address),
-            operatorSession: () => readReceivingAgentSetting().session ?? KERNEL_OPERATOR_SESSION,
-            addresses: (sessionName) => sessionRegistry.sessionAddresses(sessionName),
+    ? new CompactionEnforcerRegistry([
+        [
+          "claude-code",
+          new ClaudeCompactionEnforcer(compactionSettingsStore, deps.sessionTransport, {
+            ...sharedCompactionOpts,
+            onRestoreUptakeUnknown: (unknown) => reportRestoreUptakeUnknown(db, queueRepoInstance, unknown, recoveryInability),
+            // #3389: the post-compaction steps wait for the seat's own SessionStart(compact) report, as the daemon recorded it.
+            compactSignalSince: (sessionName, sinceMs, generation) =>
+              agentActivityStore.findCompactSessionStart({ sessionName, sinceMs, generation }),
           }),
-          onPostRestoreComplete: (receipt) => {
-            recordManagedWidthReceipt(
-              receipt,
-              watchdogJobsRepoInstance,
-              watchdogHistoryLogInstance,
-            );
-          },
-        },
-      )
+        ],
+        [
+          "codex",
+          new ClaudeCompactionEnforcer(compactionSettingsStore, deps.sessionTransport, {
+            ...sharedCompactionOpts,
+            spec: createCodexCompactionRuntimeSpec(),
+            onRestoreDeliveryComplete: (receipt) =>
+              reportRestoreDeliveryFailure(db, queueRepoInstance, receipt, { completed: true, terminalStage: true, unable: recoveryInability }),
+            // Codex confirms compaction from native rollout JSONL records bound to this conversation.
+            compactSignalSince: () => null,
+            compactTranscriptEvidence: (transcriptPath, sinceMs, sessionId) =>
+              codexCompactEvidenceSince(transcriptPath, sinceMs, { sessionId }),
+            onNativeCompactedBeforePrep: (sessionName, info) =>
+              reportCodexEarlyNativeCompaction(db, queueRepoInstance, sessionName, info, recoveryInability),
+            onMissingRecap: (sessionName, info) =>
+              reportCodexMissingRecap(db, queueRepoInstance, sessionName, info, recoveryInability),
+            onUnconfirmedCompaction: (sessionName, info) =>
+              reportCodexUnconfirmedCompaction(db, queueRepoInstance, sessionName, info, recoveryInability),
+          }),
+        ],
+      ])
     : undefined;
   // A send to a seat this enforcer is compacting or restoring is delivered as always, with a notice of what it recorded.
   if (compactionEnforcer) deps.sessionTransport?.setCompactionObserver((sessionName) => compactionEnforcer.observedCompaction(sessionName));

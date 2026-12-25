@@ -4,6 +4,7 @@ import { Hono } from "hono";
 import { shellQuote } from "../adapters/shell-quote.js";
 import type Database from "better-sqlite3";
 import type { ClaudeCompactionEnforcer, ManualCompactionOutcome } from "../domain/claude-compaction-enforcer.js";
+import type { CompactionEnforcerRegistry } from "../domain/compaction-enforcer-registry.js";
 import { compactionBasisPercentage, type ContextUsageStore } from "../domain/context-usage-store.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import type { PiCompactionService } from "../domain/pi-compaction-service.js";
@@ -97,7 +98,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
   });
 
   router.post("/trigger", async (c) => {
-    const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
+    const enforcer = c.get("compactionEnforcer" as never) as (ClaudeCompactionEnforcer | CompactionEnforcerRegistry) | undefined;
     const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
     const usageStore = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
     const db = c.get("db" as never) as Database.Database | undefined;
@@ -187,7 +188,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     }
 
     if (outcome.triggered) {
-      return c.json({ ok: true, session: sessionName, stage: outcome.stage, compact: compactResultText("submitted_unconfirmed") });
+      return c.json({ ok: true, session: sessionName, stage: outcome.stage, compact: compactResultText("submitted_unconfirmed", row.runtime) });
     }
 
     const statusMap: Record<string, number> = {
@@ -210,13 +211,13 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
       session: sessionName,
       stage: outcome.stage,
       reason: outcome.reason,
-      ...(outcome.preparation ? { preparation: outcome.preparation, compact: compactResultText(outcome.preparation.compact) } : {}),
+      ...(outcome.preparation ? { preparation: outcome.preparation, compact: compactResultText(outcome.preparation.compact, row.runtime) } : {}),
       error: manualOutcomeMessage(sessionName, outcome),
     }, status);
   });
 
   router.post("/cancel", async (c) => {
-    const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
+    const enforcer = c.get("compactionEnforcer" as never) as (ClaudeCompactionEnforcer | CompactionEnforcerRegistry) | undefined;
     const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
     if (!transport) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
     const body = await c.req.json<{ session?: string }>().catch(() => ({} as { session?: string }));
@@ -238,7 +239,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     // The cancel stops managed work in this daemon at once; whether a restart keeps it stopped depends on its record being saved.
     const cancellationSaved = !enforcer.hasUnsavedRecord(session);
     return c.json({ ok: true, session: body.session, preparation, cancellationSaved,
-      ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
+      ...(preparation ? { compact: compactResultText(preparation.compact, seat?.node.runtime) } : {}),
       guidance: `Managed preparation and pending restore/audit are disarmed. Cancellation sent no input. It cannot undo a submitted /compact or confirm whether it ran. ${cancellationSaved
         ? "No restore request follows cancellation: check the pane before retrying."
         : "No restore request follows cancellation in this daemon, but its record isn't saved yet (cancellationSaved is false). OpenRig retries the write on later polls; until it's saved, a daemon restart can bring back the late-report watch or restore it ended. Check the pane before retrying."} If it compacted or you cannot tell, send a normal restore request naming preparation.mapPath from --state (or the unconfirmedCompaction.mapPath kept from --state before cancelling), asking it to skip reading if it did not compact; a retry would compact it again. An explicit retry still requires the live pane to be idle.`,
@@ -246,7 +247,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
   });
 
   router.post("/rearm", async (c) => {
-    const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
+    const enforcer = c.get("compactionEnforcer" as never) as (ClaudeCompactionEnforcer | CompactionEnforcerRegistry) | undefined;
     const transport = c.get("sessionTransport" as never) as SessionTransport | undefined;
     const db = c.get("db" as never) as Database.Database | undefined;
     if (!enforcer || !transport || !db) return c.json({ ok: false, reason: "compaction_unavailable" }, 503);
@@ -257,14 +258,16 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const resolved = await transport.resolveSessions({ session });
     if (!resolved.ok) return c.json({ ok: false, error: resolved.error }, resolved.code === "ambiguous" ? 409 : 404);
     if (!seat) return c.json({ ok: false, reason: "session_missing" }, 404);
-    if (seat.node.runtime !== "claude-code") return c.json({ ok: false, reason: "runtime_filter" }, 422);
+    const supportsRuntime = "supportsRuntime" in enforcer && typeof enforcer.supportsRuntime === "function"
+      ? enforcer.supportsRuntime(seat.node.runtime) : seat.node.runtime === "claude-code";
+    if (!supportsRuntime) return c.json({ ok: false, reason: "runtime_filter" }, 422);
     enforcer.recoverSeat({ sessionName: session, cwd: seat.node.cwd, runtime: seat.node.runtime });
     if (!enforcer.rearmAutomaticThreshold(session)) return c.json({ ok: false, reason: "already_in_progress" }, 409);
     return c.json({ ok: true, session, guidance: "Threshold deduplication cleared. Other policy, cooldown and idle gates still apply; no input was sent." });
   });
 
   router.get("/state", (c) => {
-    const enforcer = c.get("compactionEnforcer" as never) as ClaudeCompactionEnforcer | undefined;
+    const enforcer = c.get("compactionEnforcer" as never) as (ClaudeCompactionEnforcer | CompactionEnforcerRegistry) | undefined;
     const session = c.req.query("session");
     if (!session) {
       return c.json({ ok: false, error: "Missing required query param: session" }, 400);
@@ -283,22 +286,28 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const physical = resolved?.sessionName ?? session;
     if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.cwd, runtime: seat.runtime });
     if (seat && physical !== session) enforcer.recoverSeat({ sessionName: physical, cwd: seat.cwd, runtime: seat.runtime });
+    const targetEnforcer = (seat?.runtime && "forRuntime" in enforcer && typeof enforcer.forRuntime === "function"
+      ? enforcer.forRuntime(seat.runtime) : undefined) ?? enforcer;
     // Attempts and manual requests are kept under the physical session name too, as /request and /cancel resolve it.
-    const preparation = enforcer.getPreparationState(physical);
-    const stranded = enforcer.getStrandedCompaction(physical);
-    const owedRestore = enforcer.getOwedRestore(physical);
-    const preparationNotice = enforcer.getPreparationNotice(physical);
+    const preparation = targetEnforcer.getPreparationState(physical);
+    const stranded = targetEnforcer.getStrandedCompaction(physical);
+    const owedRestore = targetEnforcer.getOwedRestore(physical);
+    const preparationNotice = targetEnforcer.getPreparationNotice(physical);
     // #5053: a /compact with no confirmed compaction, which no preparation or owed restore shows any more.
     // Keyed, like the context monitor's attempts, by the physical session name.
-    const unconfirmedCompaction = enforcer.getUnconfirmedCompaction(physical);
+    const unconfirmedCompaction = targetEnforcer.getUnconfirmedCompaction(physical);
     // #4839: why a new automatic preparation is waiting and until when, or that its maximum delay expired.
-    const liveConversationDelay = enforcer.getLiveConversationDelay(physical);
-    return c.json({ ok: true, session, automaticThresholdLatched: enforcer.getAutomaticThresholdLatch(physical), state: enforcer.getManualCompactionState(physical), preparation,
+    const liveConversationDelay = targetEnforcer.getLiveConversationDelay(physical);
+    const earlyNativeCompaction = targetEnforcer.getEarlyNativeCompaction?.(physical) ?? null;
+    const missingRecap = targetEnforcer.getMissingRecap?.(physical) ?? null;
+    return c.json({ ok: true, session, automaticThresholdLatched: targetEnforcer.getAutomaticThresholdLatch(physical), state: targetEnforcer.getManualCompactionState(physical), preparation,
       ...(liveConversationDelay ? { liveConversationDelay } : {}),
       ...(owedRestore ? { owedRestore } : {}),
       ...(preparationNotice ? { preparationNotice } : {}),
       ...(unconfirmedCompaction ? { unconfirmedCompaction } : {}),
-      ...(preparation ? { compact: compactResultText(preparation.compact) } : {}),
+      ...(earlyNativeCompaction ? { nativeCompactedBeforePrep: earlyNativeCompaction } : {}),
+      ...(missingRecap ? { missingRecap } : {}),
+      ...(preparation ? { compact: compactResultText(preparation.compact, seat?.runtime) } : {}),
       ...(preparation?.reason === "occupant_generation_unavailable"
         ? { guidance: manualReasonMessage(session, preparation.reason) } : {}),
       ...(stranded ? { stranded: { ...stranded, detail: "This seat's managed compaction is from before an OpenRig restart and too old for OpenRig to resume, so its restore steps may still be owed. If it compacted or you can't tell, send it a normal restore request naming mapPath, asking it to skip reading if it did not compact." } } : {}),
@@ -346,9 +355,10 @@ function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompac
 
 /** The /compact command's result in words. `preparation.delivery` is the preparation prompt's delivery;
  *  this is the command's, and it never claims that compaction ran. */
-export function compactResultText(compact: "not_sent" | "submitted_unconfirmed" | "uncertain"): string {
+export function compactResultText(compact: "not_sent" | "submitted_unconfirmed" | "uncertain", runtime?: string | null): string {
+  const runtimeLabel = runtime === "codex" ? "Codex" : "Claude Code";
   switch (compact) {
-    case "submitted_unconfirmed": return "submitted, unconfirmed: OpenRig sent /compact and Enter to the seat; it does not check whether Claude Code then started compacting.";
+    case "submitted_unconfirmed": return `submitted, unconfirmed: OpenRig sent /compact and Enter to the seat; it does not check whether ${runtimeLabel} then started compacting.`;
     case "uncertain": return "uncertain: /compact may have reached the seat, possibly as text left in its input box without Enter; it was not retried.";
     default: return "not sent: OpenRig has not sent /compact for this attempt.";
   }

@@ -992,9 +992,10 @@ export function classifyPaneActivity(paneContent: string, options: ClassifyPaneO
   const promptScanLines = historyAboveInput ? [] : currentPromptRegion(lastNonBlank.slice(-PROMPT_SCAN_LINES), options.runtime);
   const trailingNonBlank = lastNonBlank.slice(-3);
   const lastLine = lastNonBlank.at(-1) ?? "";
+  const codexBox = options.runtime === "codex" ? codexInputBox(paneContent) : null;
   const idlePromptLine = trailingNonBlank.find((line) =>
     IDLE_PROMPT_PATTERNS.some((pattern) => pattern.test(line))
-  );
+  ) ?? (codexBox && codexBox.text === "" ? codexBox.lines[codexBox.inputAt]?.trim() : undefined);
   const idleStatusBarLine = IDLE_STATUS_BAR_PATTERNS.some((pattern) => pattern.test(lastLine))
     ? lastLine
     : null;
@@ -1698,11 +1699,17 @@ const CODEX_STATUS_LINE_WRAPPED_ROWS = 2;
 
 /** The supported status/path + optional hint footer ends at the visible bottom.
  * Share only its boundary: capture's placeholder heuristic is not close authority. */
+const CODEX_COMPOSER_RULE = /^─{3,}$/;
+function isCodexFooterBoundary(line: string): boolean {
+  const trimmed = line.trim();
+  return !trimmed || CODEX_COMPOSER_RULE.test(trimmed);
+}
+
 function codexFooterSeparator(lines: string[], allowNativePath = true): number {
   let last = lines.length - 1;
   while (last >= 0 && !lines[last]!.trim()) last--;
   let footerStart = last;
-  while (footerStart > 0 && lines[footerStart - 1]!.trim()) footerStart--;
+  while (footerStart > 0 && !isCodexFooterBoundary(lines[footerStart - 1]!)) footerStart--;
   const footer = lines.slice(footerStart, last + 1);
   // The hint row is the footer's last; rows between it and the status line's first are that line's own wrapped rows
   // (#14): Codex 0.171 wraps a status line wider than the pane over the rows its area allows, so an unattached seat's
@@ -1717,7 +1724,7 @@ function codexFooterSeparator(lines: string[], allowNativePath = true): number {
     || !wrapped.every((row) => CODEX_STATUS_CONTINUATION_ROW.test(row) && !numbered.test(row.trimStart()))
     || !(codexStatusLine(footer[0]!, allowNativePath) || chosenStatusLine)) return -1;
   const separator = footerStart - 1;
-  return separator >= 1 && !lines[separator]!.trim() ? separator : -1;
+  return separator >= 1 && isCodexFooterBoundary(lines[separator]!) ? separator : -1;
 }
 
 /** The current Codex input box: its normalized text ("" when empty), its rows as drawn (the prompt glyph removed)

@@ -41,7 +41,7 @@ const NO_CAPABLE_RECIPIENT = "; no capable recovery recipient";
  *  OpenRig holds positive evidence can't act now is passed over with that evidence named, in the same order. When no
  *  capable recipient resolves, the first agent the route reached keeps the notice and the note says so; with none at
  *  all, it throws as before. */
-function recoveryRecipient(db: Database.Database, queue: QueueRepository, session: string, unable?: RecoveryInability): RecoveryRecipient {
+export function recoveryRecipient(db: Database.Database, queue: QueueRepository, session: string, unable?: RecoveryInability): RecoveryRecipient {
   const unusable = (candidate: string): string | null => {
     if (candidate === session || physicalSessionName(db, candidate) === physicalSessionName(db, session))
       return `${candidate}, the receiving address, is the seat this notice is about`;
@@ -112,7 +112,7 @@ export function newestCompleteMap(attemptMapPath: string, sessionName: string): 
 }
 
 /** One existing diagnostic queue item per compaction attempt, also across restarts. */
-export async function reportRestoreDeliveryFailure(db: Database.Database, queue: QueueRepository, failure: RestoreDeliveryFailure, options?: { completed?: boolean; unable?: RecoveryInability }): Promise<void> {
+export async function reportRestoreDeliveryFailure(db: Database.Database, queue: QueueRepository, failure: RestoreDeliveryFailure, options?: { completed?: boolean; terminalStage?: boolean; unable?: RecoveryInability }): Promise<void> {
   const { sessionName, attemptId, lastDelivery } = failure;
   const qitemId = `qitem-compaction-restore-${attemptId}`;
   const reason = [lastDelivery.reason, lastDelivery.activity?.reason, lastDelivery.errorClass].filter(Boolean).join("; ");
@@ -133,7 +133,7 @@ export async function reportRestoreDeliveryFailure(db: Database.Database, queue:
       }
       return;
     }
-    if (options?.completed && lastDelivery.ok && lastDelivery.stage === "compliance_prompt") {
+    if (options?.completed && lastDelivery.ok && (lastDelivery.stage === "compliance_prompt" || options?.terminalStage === true)) {
       const caveat = lastDelivery.reason === "delivered_over_unreadable_pane" ? " over an unreadable pane"
         : lastDelivery.reason === "delivered_over_unreadable_input_box" ? " over an unreadable input box" : "";
       const completed = `Managed restore for ${sessionName}: ${lastDelivery.stage} delivered at ${lastDelivery.at}${caveat}; current restore sequence delivered`;
@@ -325,6 +325,9 @@ const NOTICE_KINDS = [
   { prefix: "qitem-compaction-restore-", kind: "restore", label: "Managed restore" },
   { prefix: "qitem-compaction-uptake-", kind: "uptake", label: "Restore uptake check" },
   { prefix: "qitem-compaction-preparation-", kind: "preparation", label: "Managed preparation" },
+  { prefix: "qitem-compaction-early-native-", kind: "early-native", label: "Early native compaction" },
+  { prefix: "qitem-compaction-missing-recap-", kind: "missing-recap", label: "Missing compaction recap" },
+  { prefix: "qitem-compaction-unconfirmed-", kind: "unconfirmed", label: "Unconfirmed compaction" },
 ] as const;
 
 function noticeKind(item: QueueItem): (typeof NOTICE_KINDS)[number] | null {

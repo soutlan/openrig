@@ -123,7 +123,9 @@ export class SeatStatusService {
   private rigRepo: RigRepository;
   private env: NodeJS.ProcessEnv;
   private nativeHome: string | undefined;
-  private compactionEnforcer?: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "observedCompaction" | "getOwedRestore">;
+  private compactionEnforcer?: Pick<ClaudeCompactionEnforcer, "recoverSeat" | "observedCompaction" | "getOwedRestore"> & {
+    supportsRuntime?: (runtime: string | null | undefined) => boolean;
+  };
   private activityStore?: Pick<AgentActivityStore, "getPermissionStopForNode">;
   private seatActivity?: SeatActivityService;
 
@@ -315,7 +317,8 @@ export class SeatStatusService {
 
   private compactionStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "compaction"> {
     const enforcer = this.compactionEnforcer, session = entry.canonicalSessionName;
-    if (!enforcer || entry.runtime !== "claude-code" || !session) return {};
+    const supported = enforcer?.supportsRuntime ? enforcer.supportsRuntime(entry.runtime) : entry.runtime === "claude-code";
+    if (!enforcer || !supported || !session) return {};
     enforcer.recoverSeat({ sessionName: session, cwd: entry.cwd, runtime: entry.runtime });
     const observed = enforcer.observedCompaction(session);
     return observed ? { compaction: { ...observed, owedRestore: enforcer.getOwedRestore(session) } } : {};

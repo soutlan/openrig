@@ -20,13 +20,13 @@ export interface CompactDeps {
  */
 export function compactCommand(depsOverride?: CompactDeps): Command {
   const cmd = new Command("compact")
-    .description("Manually trigger one seat's compaction: the Claude guided lifecycle or Pi's native compact RPC")
-    .argument("<session>", "Target Claude or Pi session name (e.g. dev-impl@my-rig)")
+    .description("Manually trigger one seat's compaction: the Claude guided lifecycle, Codex preparation/compaction, or Pi's native compact RPC")
+    .argument("<session>", "Target Claude, Codex, or Pi session name (e.g. dev-impl@my-rig)")
     .option("--json", "JSON output for agents")
-    .option("--skip-map", "Claude: skip the restore-map prerequisite once; ignored for Pi")
-    .option("--cancel", "Claude only: disarm managed preparation or pending restore/audit; cannot undo a submitted /compact")
-    .option("--rearm", "Claude only: clear automatic threshold deduplication without sending input")
-    .option("--state", "Show the current state without triggering (Claude preparation/map/deadline; Pi runner-sidecar state)")
+    .option("--skip-map", "Claude/Codex: skip the preparation recap/map prerequisite once; ignored for Pi")
+    .option("--cancel", "Claude/Codex: disarm managed preparation or pending restore/audit; cannot undo a submitted /compact")
+    .option("--rearm", "Claude/Codex: clear automatic threshold deduplication without sending input")
+    .option("--state", "Show the current state without triggering (Claude/Codex preparation/recap/deadline; Pi runner-sidecar state)")
     .addHelpText("after", `
 Examples:
   rig compact dev-impl@my-rig          Trigger one seat's compaction now
@@ -102,7 +102,7 @@ OpenRig sends no restore or audit prompts for Pi. --skip-map is ignored for Pi;
 already_in_progress, unsupported, terminal_policy_refused,
 terminal_policy_unavailable, held and the transport's own reasons.
 
-Runtimes other than Claude and Pi are rejected as runtime_filter. The unsupported
+Runtimes other than Claude, Codex, and Pi are rejected as runtime_filter. The unsupported
 detection matches the error text of omo 5.1.48 (engine senpi 2026.10.25-2), the
 fork this was checked against; general Pi support is not claimed. On such a
 build, the first trigger may return submitted_unconfirmed before the RPC error

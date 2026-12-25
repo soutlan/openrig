@@ -145,6 +145,11 @@ Keys:
   policies.claude_compaction.*
                          enabled, threshold_percent, compact_instruction,
                          message_inline, message_file_path
+  policies.codex_compaction.*
+                         enabled, threshold_percent (default 85), preparation_root,
+                         pre_compact_instruction, compact_instruction, message_inline,
+                         message_file_path, post_restore_audit_instruction,
+                         live_conversation_max_delay_minutes
   policies.idle_gate_qitem.scan_interval_seconds
   policies.idle_gate_qitem.active_wake_interval_seconds
   policies.seat_scale.*  enabled, observe, idle_threshold_minutes (60–525600, default 240),
