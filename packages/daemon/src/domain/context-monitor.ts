@@ -384,7 +384,7 @@ export class ContextMonitor {
         cmuxSurface: null,
         updatedAt: "",
         cwd: session.cwd ?? "",
-        ...(claude && session.generation_uuid ? { launchGeneration: session.generation_uuid } : {}),
+        ...((claude || session.runtime === "antigravity") && session.generation_uuid ? { launchGeneration: session.generation_uuid } : {}),
       }, ...(claude ? [{ observationPass: pass, ...(session.resume_token ? { resumeToken: session.resume_token } : {}), ...(rotation ? { resumeRotation: rotation } : {}) }]
         : session.runtime === "codex" ? [{ observationPass: pass }] : []));
       const pending = readiness.ready && claude && isCurrent()
