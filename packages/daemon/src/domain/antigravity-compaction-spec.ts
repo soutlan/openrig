@@ -411,7 +411,11 @@ export function buildAntigravityPostCompactRestorePrompt(input: {
   if (effectiveMapPath) {
     pieces.push(`This attempt's restore map is ${effectiveMapPath}; read it in full with read_file.`);
   } else if (input.noMapRequired) {
-    pieces.push("No restore map was required for this compaction (--skip-map); restore from the marker, instructions, and transcript below.");
+    pieces.push(
+      markerExists && !input.nativeCompactedBeforePrep
+        ? "No restore map was required for this compaction (--skip-map); restore from the marker, instructions, and transcript below."
+        : "No restore map was required for this compaction (--skip-map); restore from the instructions and transcript below.",
+    );
   }
 
   const overflow = input.overflowCompactInstruction?.trim().replace(/\s+/g, " ");

@@ -306,6 +306,84 @@ describe("Antigravity pane classifier, prompt cards, composer draft guard, and p
       state: "attention",
       reason: "selection_prompt",
     });
+
+    // 6. PR #6 P1-1 regression: multiline draft containing an inner shorter/indented rule and
+    //    quoted `>` must NOT form a false empty composer frame.
+    const multilineDraftWithInnerRule = [
+      rule,
+      "> Explain this",
+      "  ──────",
+      "  >",
+      rule,
+      "agent (model) /agents",
+    ].join("\n");
+    expect(classifyAntigravityPaneActivity(multilineDraftWithInnerRule)).toMatchObject({
+      state: "attention",
+      reason: "prompt_draft",
+    });
+    expect(
+      inspectAntigravityComposerInput({
+        screen: multilineDraftWithInnerRule,
+        cursor: { x: 4, y: 3, width: 80, height: 24 },
+        inMode: false,
+      }),
+    ).toMatchObject({
+      state: "text",
+      rows: ["Explain this", "──────", ">"],
+    });
+    expect(
+      annotateAntigravityInputBox(multilineDraftWithInnerRule, { x: 4, y: 3, width: 80, height: 24 }),
+    ).toMatchObject({ status: "typed" });
+
+    // 7. PR #6 P1-2 regression: authored prose mentioning `Plan:` and `(shift+tab to cycle)` must
+    //    NOT match the verified agy mode placeholders (neither in plain capture nor unstyled snapshot).
+    const proseLookingLikeMode = [
+      rule,
+      "> Plan: write tests (shift+tab to cycle)",
+      rule,
+      "agent (model) /agents",
+    ].join("\n");
+    expect(classifyAntigravityPaneActivity(proseLookingLikeMode)).toMatchObject({
+      state: "attention",
+      reason: "prompt_draft",
+    });
+    expect(
+      inspectAntigravityComposerInput({
+        screen: proseLookingLikeMode,
+        cursor: { x: 2, y: 1, width: 80, height: 24 },
+        inMode: false,
+      }),
+    ).toMatchObject({
+      state: "text",
+      rows: ["Plan: write tests (shift+tab to cycle)"],
+    });
+    expect(
+      annotateAntigravityInputBox(proseLookingLikeMode, { x: 2, y: 1, width: 80, height: 24 }),
+    ).toMatchObject({ status: "unknown" });
+    expect(
+      annotateAntigravityInputBox(proseLookingLikeMode, { x: 42, y: 1, width: 80, height: 24 }),
+    ).toMatchObject({ status: "typed" });
+
+    // Styled non-faint text matching a real placeholder word-for-word must NOT be classified empty.
+    const styledTypedModeText = [
+      `\x1b[90m${rule}`,
+      "\x1b[94m>\x1b[39m \x1b[0mPlan mode: research & plan only (shift+tab to cycle)",
+      `\x1b[90m${rule}`,
+      "? for shortcuts\x1b[39m",
+    ].join("\n");
+    expect(
+      inspectAntigravityComposerInput({
+        screen: styledTypedModeText,
+        cursor: { x: 2, y: 1, width: 80, height: 24 },
+        inMode: false,
+      }),
+    ).toMatchObject({
+      state: "text",
+      rows: ["Plan mode: research & plan only (shift+tab to cycle)"],
+    });
+    expect(
+      annotateAntigravityInputBox(styledTypedModeText, { x: 2, y: 1, width: 80, height: 24 }),
+    ).toMatchObject({ status: "unknown" });
   });
 
   it("inspects composer input and annotates input box accurately for empty, placeholder, draft, and unreadable screens", () => {
