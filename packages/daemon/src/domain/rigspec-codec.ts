@@ -177,6 +177,8 @@ export class RigSpecCodec {
         if (m.claudeTokenRef) member["claude_token"] = { label: m.claudeTokenRef.label, file: m.claudeTokenRef.tokenFile };
         if (m.claudeMcp !== undefined) member["claude_mcp"] = m.claudeMcp;
         if (m.codexPermissions !== undefined) member["codex_permissions"] = m.codexPermissions;
+        if (m.antigravityPermissions !== undefined) member["antigravity_permissions"] = m.antigravityPermissions;
+        if (m.antigravityMcp !== undefined) member["antigravity_mcp"] = m.antigravityMcp;
         if (m.launchWrapper !== undefined) member["launch_wrapper"] = [...m.launchWrapper];
         if (m.processLimits !== undefined) member["process_limits"] = processLimitsToSpec(m.processLimits);
         if (m.statuslineThrottle !== undefined) member["statusline_throttle"] = m.statuslineThrottle;
@@ -273,6 +275,8 @@ export class LegacyRigSpecCodec {
         if (node.claudeTokenRef) n["claude_token"] = { label: node.claudeTokenRef.label, file: node.claudeTokenRef.tokenFile };
         if (node.claudeMcp !== undefined) n["claude_mcp"] = node.claudeMcp;
         if (node.codexPermissions !== undefined) n["codex_permissions"] = node.codexPermissions;
+        if (node.antigravityPermissions !== undefined) n["antigravity_permissions"] = node.antigravityPermissions;
+        if (node.antigravityMcp !== undefined) n["antigravity_mcp"] = node.antigravityMcp;
         if (node.launchWrapper !== undefined) n["launch_wrapper"] = [...node.launchWrapper];
         if (node.processLimits !== undefined) n["process_limits"] = processLimitsToSpec(node.processLimits);
         if (node.statuslineThrottle !== undefined) n["statusline_throttle"] = node.statuslineThrottle;

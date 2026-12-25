@@ -1324,20 +1324,22 @@ identity remains unverified; a version number alone cannot clear it.
   cmd
     .command("set-permissions")
     .argument("<seat>", "Canonical session name or logical seat ref")
-    .option("--mode <mode>", "floor, full_bypass, inherit, or a Claude mode supported by the bound managed launch context")
-    .option("--rules <file>", "JSON allow/ask/deny lists for this Claude seat; replaces its recorded rules without changing its mode")
+    .option("--mode <mode>", "floor, full_bypass, inherit, or a Claude/Antigravity mode (locked, accept-edits, auto, full_bypass)")
+    .option("--rules <file>", "JSON allow/ask/deny lists for this Claude or Antigravity seat; replaces its recorded rules without changing its mode")
     .option("--auto-mode <file>", "JSON Claude autoMode block for this seat; replaces its recorded block without changing its mode")
     .option("--clear-auto-mode", "Clear this Claude seat's recorded autoMode block")
     .option("--codex-permissions <file>", "JSON sandbox/approval envelope, or filesystem policy, for this Codex seat; replaces its recorded mode")
     .option("--codex-profile <name>", "Codex config profile for this seat, or inherit to clear it; approval stays with the envelope or session")
+    .option("--antigravity-permissions <file>", "JSON allow/ask/deny native agy rules for this Antigravity seat (persisted in per-seat permissions.json)")
+    .option("--antigravity-mcp <value>", "Antigravity MCP setting: none (inheritMcp: false) or inherit (clear opt-out)")
     .requiredOption("--reason <text>", "Reason for the audited future-launch selection")
     .option("--operator <address>", "Operator recorded on the audit event when no session identity is present")
     .option("--json", "JSON output for agents")
     .description("Select native permissions for future managed launches; no relaunch or work-posture change")
-    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\nClaude --mode changes apply at the next managed launch, including a restore that resumes the conversation. In-place restart --keep-conversation uses the launch-time arguments, even with --restart-anyway: permission flags apply again; with none, Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.\n--rules takes a JSON object with allow, ask and deny lists only; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request or untrusted), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.")
-    .action(async (seat: string, opts: { mode?: string; rules?: string; autoMode?: string; clearAutoMode?: boolean; codexPermissions?: string; codexProfile?: string; reason: string; operator?: string; json?: boolean }) => {
-      if ([opts.mode, opts.rules, opts.autoMode, opts.clearAutoMode, opts.codexPermissions, opts.codexProfile].filter(value => value !== undefined).length !== 1) {
-        console.error("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --codex-permissions <file> or --codex-profile <name>."); process.exitCode = 1; return;
+    .addHelpText("after", "\nUse inherit to clear this seat's explicit selection. Current native processes, history, rules and hooks remain unchanged. A later lifecycle action needs its own authorization.\nClaude --mode changes apply at the next managed launch, including a restore that resumes the conversation. In-place restart --keep-conversation uses the launch-time arguments, even with --restart-anyway: permission flags apply again; with none, Claude's own resume decides the mode. For a stopped seat, rig launch <rig> <node> --plan previews restore selection (requires a snapshot). Use the selected snapshot ID with rig launch <rig> <node> --snapshot-id <id>; a non-pod seat needs that explicit ID to restore rather than start a new session. A running seat is left unchanged. A fresh launch starts a new conversation; preview it without changes: rig seat launch <seat> --fresh --plan.\n--rules takes a JSON object with allow, ask and deny lists only; ask lists rules Claude asks about before running, even when an allow rule also matches (its native permissions.ask). Use empty lists to clear the seat rules. It does not remove inherited grants or change the running process. An older OpenRig without ask rules refuses to launch a seat whose rules include ask: before downgrading, record the rules without ask.\n--auto-mode takes a JSON object with Claude's environment, allow, soft_deny and hard_deny lists of prose entries, and optionally classifyAllShell. Claude adds them to your user and managed auto mode settings. Without \"$defaults\", a list may replace Claude's built-in entries for that section, unless another scope (user or managed settings) keeps \"$defaults\" there; OpenRig warns but doesn't add it. claude auto-mode config shows the effective lists. --clear-auto-mode stops OpenRig passing a block; user and managed settings are unaffected.\n--codex-permissions takes a JSON object: sandbox (workspace-write or read-only), approval (never, on-request or untrusted), and for workspace-write network_access, writable_roots (absolute paths), exclude_tmpdir_env_var and exclude_slash_tmp. Or, in place of sandbox and those fields, filesystem: a nonempty mapping of absolute paths, ~/paths or native special paths such as :minimal and :workspace_roots to read, write or deny, with approval never or on-request and an optional network_access. It replaces a recorded mode; --mode replaces the envelope. Full access stays --mode full_bypass.\n--codex-profile reports an absent, changed or unchecked profile file without refusing; a profile that fails to load is refused.\n--antigravity-permissions takes a JSON object with native agy allow, ask and deny rule lists (command(...), read_file(...), write_file(...), read_url(...), execute_url(...), download_url(...), mcp(...)), persisted in per-seat permissions.json.\n--antigravity-mcp none disables inherited MCP tools (inheritMcp: false) on the seat's generated --agent; inherit clears it.")
+    .action(async (seat: string, opts: { mode?: string; rules?: string; autoMode?: string; clearAutoMode?: boolean; codexPermissions?: string; codexProfile?: string; antigravityPermissions?: string; antigravityMcp?: string; reason: string; operator?: string; json?: boolean }) => {
+      if ([opts.mode, opts.rules, opts.autoMode, opts.clearAutoMode, opts.codexPermissions, opts.codexProfile, opts.antigravityPermissions, opts.antigravityMcp].filter(value => value !== undefined).length !== 1) {
+        console.error("Choose exactly one of --mode, --rules <file>, --auto-mode <file>, --clear-auto-mode, --codex-permissions <file>, --codex-profile <name>, --antigravity-permissions <file> or --antigravity-mcp <none|inherit>."); process.exitCode = 1; return;
       }
       let autoMode: unknown;
       if (opts.autoMode !== undefined) {
@@ -1354,12 +1356,23 @@ identity remains unverified; a version number alone cannot clear it.
         try { codexPermissions = JSON.parse(readFileSync(opts.codexPermissions, "utf8")); }
         catch { console.error(`Cannot read JSON from ${opts.codexPermissions}; provide a sandbox/approval or filesystem mapping.`); process.exitCode = 1; return; }
       }
+      let antigravityPermissions: unknown;
+      if (opts.antigravityPermissions !== undefined) {
+        try { antigravityPermissions = JSON.parse(readFileSync(opts.antigravityPermissions, "utf8")); }
+        catch { console.error(`Cannot read JSON from ${opts.antigravityPermissions}; provide an allow/ask/deny Antigravity rules mapping.`); process.exitCode = 1; return; }
+      }
       const choice = opts.rules !== undefined ? { rules } : opts.autoMode !== undefined ? { autoMode } : opts.clearAutoMode ? { autoMode: null }
         : codexPermissions !== undefined ? { codexPermissions }
+        : antigravityPermissions !== undefined ? { antigravityPermissions }
+        : opts.antigravityMcp !== undefined ? { antigravityMcp: opts.antigravityMcp }
         : opts.codexProfile !== undefined ? { codexProfile: opts.codexProfile } : { mode: opts.mode };
       await runLifecycleVerb("set-permissions", seat, { ...choice, reason: opts.reason, operator: opts.operator }, opts, data => {
-        if (opts.rules !== undefined) {
-          console.log(`Claude tool rules ${data["changed"] === false ? "unchanged" : "recorded and audited"}.`);
+        if (opts.rules !== undefined || antigravityPermissions !== undefined) {
+          console.log(`Tool rules ${data["changed"] === false ? "unchanged" : "recorded and audited"}.`);
+          console.log(String(data["effect"])); return;
+        }
+        if (opts.antigravityMcp !== undefined) {
+          console.log(`Antigravity MCP: ${(data["to"] as string | null) ?? "inherit"}${data["changed"] === false ? " (unchanged)" : " (audited)"}`);
           console.log(String(data["effect"])); return;
         }
         if (opts.autoMode !== undefined || opts.clearAutoMode) {

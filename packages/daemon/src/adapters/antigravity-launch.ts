@@ -14,6 +14,10 @@ import {
 } from "../domain/native-process-lineage.js";
 import type { AppliedLaunchObservation } from "../domain/permission-drift.js";
 import type { SeatLaunchEnvironment } from "../domain/seat-launch-environment.js";
+import {
+  antigravityBaselineAllowRules,
+  compileAntigravitySettingsPermissions,
+} from "../domain/antigravity-permissions.js";
 
 export const ANTIGRAVITY_RUNTIME = "antigravity" as const;
 export const ANTIGRAVITY_RESUME_TYPE = "antigravity_id" as const;
@@ -81,6 +85,8 @@ export interface AntigravitySettingsInput {
   nodeExecutable?: string;
   permissionMode?: string;
   permissions?: AntigravityPermissionsConfig;
+  openrigHome?: string;
+  homeDir?: string;
 }
 
 export interface AntigravityLaunchOpts {
@@ -93,6 +99,7 @@ export interface AntigravityLaunchOpts {
   permissionMode?: string;
   conversationId?: string;
   nodeExecutable?: string;
+  cwd?: string;
 }
 
 export interface AntigravityLaunchFsOps {
@@ -109,6 +116,8 @@ export interface AntigravitySeatLauncherDeps {
   stateRoot: string;
   collectorScriptPath: string;
   contextSidecarPath: (sessionName: string) => string;
+  openrigHome?: string;
+  homeDir?: string;
   seatLaunchEnvironment?: SeatLaunchEnvironment;
   resolveAgyExecutable?: () => string | undefined;
   nodeExecutable?: string;
@@ -122,6 +131,7 @@ export interface AntigravitySeatLauncherDeps {
 export interface AntigravityLaunchRequest {
   sessionName: string;
   cwd: string;
+  seatRoot?: string;
   model?: string | null;
   effort?: string | null;
   launchPosture?: "floor" | "full_bypass" | "auto";
@@ -331,13 +341,24 @@ export function buildAntigravitySettingsJson(
     settings.toolPermission = "request-review";
   }
 
-  if (input.permissions) {
-    settings.permissions = {
-      allow: [...input.permissions.allow],
-      ask: [...input.permissions.ask],
-      deny: [...input.permissions.deny],
-    };
-  }
+  // Always emit all 3 permissions arrays so omitted keys never inherit global permissions.allow.
+  const resolvedPermissions = input.permissions
+    ? {
+        allow: [...input.permissions.allow],
+        ask: [...input.permissions.ask],
+        deny: [...input.permissions.deny],
+      }
+    : input.homeDir !== undefined
+      ? compileAntigravitySettingsPermissions({
+          openrigHome: input.openrigHome,
+          homeDir: input.homeDir,
+        })
+      : {
+          allow: antigravityBaselineAllowRules(input.openrigHome),
+          ask: [],
+          deny: [],
+        };
+  settings.permissions = resolvedPermissions;
 
   return settings;
 }
@@ -386,6 +407,7 @@ export function buildAntigravityLaunchCommand(opts: AntigravityLaunchOpts): {
     "AGY_CLI_DISABLE_AUTO_UPDATE=true",
     `OPENRIG_RUNTIME=${ANTIGRAVITY_RUNTIME}`,
     ...(opts.nodeExecutable?.trim() ? [`OPENRIG_NODE=${opts.nodeExecutable.trim()}`] : []),
+    ...(opts.cwd?.trim() ? [`OPENRIG_SEAT_PROJECT_DIR=${opts.cwd.trim()}`] : []),
   ];
   const command = [
     "/usr/bin/env",
@@ -599,9 +621,19 @@ export class AntigravitySeatLauncher {
     if (request.launchWrapper?.length && !this.deps.seatLaunchEnvironment) {
       return { ok: false, reason: "send_failed", message: "launch_wrapper support unavailable; no agent started." };
     }
+    const agentName = request.agentName?.trim();
+    if (!agentName) {
+      return {
+        ok: false,
+        reason: "send_failed",
+        message: "Antigravity managed launch requires a per-seat --agent name.",
+      };
+    }
 
-    const paths = this.paths(sessionName);
-    this.fs.mkdirp(paths.seatRoot);
+    const fallbackPaths = this.paths(sessionName);
+    const seatRoot = request.seatRoot ?? fallbackPaths.seatRoot;
+    const settingsPath = nodePath.join(seatRoot, "settings.json");
+    this.fs.mkdirp(seatRoot);
     const sidecarPath = this.sidecarPath(sessionName);
     const settings = buildAntigravitySettingsJson(
       {
@@ -611,10 +643,12 @@ export class AntigravitySeatLauncher {
         nodeExecutable: this.deps.nodeExecutable,
         permissionMode: request.permissionMode,
         permissions: request.permissions,
+        openrigHome: this.deps.openrigHome,
+        homeDir: this.deps.homeDir,
       },
       this.fs.realpath,
     );
-    this.fs.writeFile(paths.settingsPath, JSON.stringify(settings, null, 2));
+    this.fs.writeFile(settingsPath, JSON.stringify(settings, null, 2));
 
     let agyCommand = "agy";
     try {
@@ -623,16 +657,18 @@ export class AntigravitySeatLauncher {
       // Fall back to pane PATH lookup if agy isn't on the daemon PATH.
     }
 
+    const canonicalCwd = canonicalizeAntigravityCwd(request.cwd, this.fs.realpath);
     const built = buildAntigravityLaunchCommand({
       agyCommand,
-      settingsPath: paths.settingsPath,
-      agentName: request.agentName,
+      settingsPath,
+      agentName,
       model: request.model,
       effort: request.effort,
       launchPosture: request.launchPosture,
       permissionMode: request.permissionMode,
       conversationId: request.conversationId,
       nodeExecutable: this.deps.nodeExecutable,
+      cwd: canonicalCwd,
     });
 
     let command = built.command;

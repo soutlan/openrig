@@ -39,6 +39,9 @@ export interface NodeBinding extends Binding {
   /** The seat's Claude `autoMode` block, read live; composed into the launch's one --settings value. */
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
+  antigravityPermissions?: import("./antigravity-permissions.js").AntigravityPermissionRules;
+  antigravityMcp?: import("./antigravity-permissions.js").AntigravityMcp;
+  antigravityAgentName?: string;
   launchWrapper?: readonly string[];
   /** A Codex seat's own permission envelope, read live; emitted instead of the posture decision. */
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;

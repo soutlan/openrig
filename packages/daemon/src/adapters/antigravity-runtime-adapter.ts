@@ -18,6 +18,12 @@ import { resolveConcreteHint } from "../domain/runtime-adapter.js";
 import type { ProjectionPlan } from "../domain/projection-planner.js";
 import { validateResumeToken } from "../domain/resume-token-validation.js";
 import { listNativeProcessesOrThrow } from "../domain/native-process-lineage.js";
+import {
+  compileAntigravitySettingsPermissions,
+  mapAntigravityPermissionPolicy,
+  readAntigravitySeatPermissions,
+  type AntigravitySeatPermissionsRecord,
+} from "../domain/antigravity-permissions.js";
 import type { TmuxAdapter } from "./tmux.js";
 import { paneAtShell } from "./omp-seat-launch.js";
 import {
@@ -29,19 +35,34 @@ import {
   type AntigravitySeatLauncher,
 } from "./antigravity-launch.js";
 import { verifyAntigravityResumeTarget } from "./antigravity-resume.js";
+import {
+  listAntigravitySkillDirs,
+  materializeAntigravityHooksJson,
+  materializeAntigravitySeatAgent,
+  mergeAntigravityGuidanceBlock,
+  projectAntigravitySeat,
+  resolveAntigravitySeatStoragePaths,
+  type AntigravitySeatIdentity,
+  type AntigravitySeatStoragePaths,
+} from "./antigravity-projection.js";
 
 export interface AntigravityAdapterFsOps extends AntigravityLaunchFsOps {
   copyFile?(source: string, destination: string): void;
   listFiles?(dirPath: string): string[];
+  removeFile?(path: string): void;
 }
 
 export interface AntigravityRuntimeAdapterDeps {
   tmux: TmuxAdapter;
   fsOps: AntigravityAdapterFsOps;
   launcher: AntigravitySeatLauncher;
+  openrigHome?: string;
+  agentsDir?: string;
+  nodeExecutable?: string;
+  resolveSeatIdentity?: (nodeId: string) => AntigravitySeatIdentity | null;
   boundPaneForSession?: (session: string) => string | null;
   listProcesses?: typeof listNativeProcessesOrThrow;
-  /** Override OS homedir in tests for fail-closed resume pre-checks. */
+  /** Override OS homedir in tests so real ~/.gemini is never read or written. */
   homeDir?: string;
 }
 
@@ -50,6 +71,10 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
   private readonly tmux: TmuxAdapter;
   private readonly fs: AntigravityAdapterFsOps;
   private readonly launcher: AntigravitySeatLauncher;
+  private readonly openrigHome?: string;
+  private readonly agentsDir?: string;
+  private readonly nodeExecutable?: string;
+  private readonly resolveSeatIdentity?: (nodeId: string) => AntigravitySeatIdentity | null;
   private readonly boundPaneForSession: AntigravityRuntimeAdapterDeps["boundPaneForSession"];
   private readonly listProcesses: typeof listNativeProcessesOrThrow;
   private readonly homeDir?: string;
@@ -58,15 +83,36 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
     this.tmux = deps.tmux;
     this.fs = deps.fsOps;
     this.launcher = deps.launcher;
+    this.openrigHome = deps.openrigHome;
+    this.agentsDir = deps.agentsDir;
+    this.nodeExecutable = deps.nodeExecutable;
+    this.resolveSeatIdentity = deps.resolveSeatIdentity;
     this.boundPaneForSession = deps.boundPaneForSession;
     this.listProcesses = deps.listProcesses ?? listNativeProcessesOrThrow;
     this.homeDir = deps.homeDir;
   }
 
-  /** Route per-seat managed guidance into seat storage rather than repo root. */
+  private resolveSeatPaths(binding: Pick<NodeBinding, "nodeId" | "tmuxSession" | "seatSkillsRoot">): AntigravitySeatStoragePaths {
+    const seatIdentity = binding.nodeId ? this.resolveSeatIdentity?.(binding.nodeId) ?? null : null;
+    return resolveAntigravitySeatStoragePaths({
+      openrigHome: this.openrigHome,
+      stateRoot: this.launcher.stateRoot,
+      agentsDir: this.agentsDir,
+      seatIdentity,
+      seatSkillsRoot: binding.seatSkillsRoot,
+      sessionName: binding.tmuxSession,
+    });
+  }
+
+  private readStoredPermissions(paths: AntigravitySeatStoragePaths): AntigravitySeatPermissionsRecord | null {
+    return readAntigravitySeatPermissions(paths.permissionsPath);
+  }
+
+  /** Route per-seat managed guidance exclusively to per-seat `guidance.md` (never repo root). */
   guidanceFileFor(binding: NodeBinding): GuidanceChoice {
-    if (!binding.tmuxSession) return { file: null };
-    return { file: this.launcher.paths(binding.tmuxSession).guidancePath };
+    const hasIdentity = Boolean(binding.tmuxSession || binding.seatSkillsRoot || (binding.nodeId && this.resolveSeatIdentity?.(binding.nodeId)));
+    if (!hasIdentity) return { file: null };
+    return { file: this.resolveSeatPaths(binding).guidancePath };
   }
 
   skillTargetPath(tmuxSession: string | null, effectiveId: string): string | null {
@@ -75,34 +121,49 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
   }
 
   async listInstalled(binding: NodeBinding): Promise<InstalledResource[]> {
-    if (!binding.tmuxSession || !this.fs.listFiles) return [];
-    const { skillsDir } = this.launcher.paths(binding.tmuxSession);
-    if (!this.fs.exists(skillsDir)) return [];
-    try {
-      const ids = [...new Set(this.fs.listFiles(skillsDir).map((f) => f.split(nodePath.sep)[0]!))].sort();
-      return ids.map((id) => ({
-        effectiveId: id,
-        category: "skill",
-        installedPath: nodePath.join(skillsDir, id),
-      }));
-    } catch {
-      return [];
-    }
+    const hasIdentity = Boolean(binding.tmuxSession || binding.seatSkillsRoot || (binding.nodeId && this.resolveSeatIdentity?.(binding.nodeId)));
+    if (!hasIdentity) return [];
+    const { skillsDir } = this.resolveSeatPaths(binding);
+    const dirs = listAntigravitySkillDirs(skillsDir, this.fs);
+    return dirs.map((dir) => ({
+      effectiveId: nodePath.basename(dir),
+      category: "skill",
+      installedPath: dir,
+    }));
   }
 
   async project(plan: ProjectionPlan, binding: NodeBinding): Promise<ProjectionResult> {
-    // Full per-seat --agent, chunked guidance, hooks.json, and antigravity_permissions
-    // projection lands in Ticket 012. Preserve clean per-seat storage without touching repo root.
-    const projected: string[] = [];
-    const skipped: string[] = [];
-    const failed: Array<{ effectiveId: string; error: string }> = [];
-    if (binding.tmuxSession) {
-      this.fs.mkdirp(this.launcher.paths(binding.tmuxSession).seatRoot);
+    const hasIdentity = Boolean(binding.tmuxSession || binding.seatSkillsRoot || (binding.nodeId && this.resolveSeatIdentity?.(binding.nodeId)));
+    if (!hasIdentity) {
+      return {
+        projected: [],
+        skipped: plan.entries.map((entry) => entry.effectiveId),
+        failed: [],
+      };
     }
-    for (const entry of plan.entries) {
-      skipped.push(entry.effectiveId);
+
+    const paths = this.resolveSeatPaths(binding);
+    let stored: AntigravitySeatPermissionsRecord | null = null;
+    try {
+      stored = this.readStoredPermissions(paths);
+    } catch (error) {
+      return {
+        projected: [],
+        skipped: [],
+        failed: [{ effectiveId: paths.agentName, error: (error as Error).message }],
+      };
     }
-    return { projected, skipped, failed };
+    const inheritMcp = (binding.antigravityMcp ?? stored?.mcp) !== "none";
+
+    return projectAntigravitySeat({
+      plan,
+      binding,
+      paths,
+      inheritMcp,
+      nodeExecutable: this.nodeExecutable,
+      homeDir: this.homeDir,
+      fsOps: this.fs,
+    });
   }
 
   async deliverStartup(
@@ -113,6 +174,9 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
     const warnings: string[] = [];
     let delivered = 0;
     const failed: Array<{ path: string; error: string }> = [];
+    const hasIdentity = Boolean(binding.tmuxSession || binding.seatSkillsRoot || (binding.nodeId && this.resolveSeatIdentity?.(binding.nodeId)));
+    const paths = hasIdentity ? this.resolveSeatPaths(binding) : null;
+    let agentAssetsChanged = false;
 
     for (const file of files) {
       let sendingInput = false;
@@ -133,17 +197,16 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
             const submitResult = await this.tmux.sendKeys(binding.tmuxSession, ["Enter"]);
             if (!submitResult.ok) throw new Error(submitResult.message);
           }
-        } else if (hint === "skill_install" && binding.tmuxSession) {
-          const { skillsDir } = this.launcher.paths(binding.tmuxSession);
-          const targetDir = nodePath.join(skillsDir, nodePath.basename(nodePath.dirname(file.absolutePath)));
+        } else if (hint === "skill_install" && paths) {
+          const targetDir = nodePath.join(paths.skillsDir, nodePath.basename(nodePath.dirname(file.absolutePath)));
           this.fs.mkdirp(targetDir);
           this.fs.writeFile(nodePath.join(targetDir, nodePath.basename(file.path)), content);
-        } else if (hint === "guidance_merge" && binding.tmuxSession) {
-          const targetPath = binding.guidanceFile ?? this.launcher.paths(binding.tmuxSession).guidancePath;
-          this.fs.mkdirp(nodePath.dirname(targetPath));
-          const existing = this.fs.exists(targetPath) ? this.fs.readFile(targetPath) : "";
-          const next = existing ? `${existing.trimEnd()}\n\n${content}` : content;
-          this.fs.writeFile(targetPath, next);
+          agentAssetsChanged = true;
+        } else if (hint === "guidance_merge" && paths) {
+          // Never write to repo root; always route to per-seat guidance.md with idempotent managed blocks + chunking.
+          const merged = mergeAntigravityGuidanceBlock(this.fs, paths.guidancePath, file.path, content);
+          warnings.push(...merged.warnings);
+          if (merged.ok) agentAssetsChanged = true;
         }
         delivered += 1;
       } catch (err) {
@@ -151,6 +214,21 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
           failed.push({ path: file.path, error: (err as Error).message });
         }
         if (sendingInput) break;
+      }
+    }
+
+    if (agentAssetsChanged && paths) {
+      try {
+        const stored = this.readStoredPermissions(paths);
+        const inheritMcp = (binding.antigravityMcp ?? stored?.mcp) !== "none";
+        materializeAntigravitySeatAgent({
+          paths,
+          inheritMcp,
+          homeDir: this.homeDir,
+          fsOps: this.fs,
+        });
+      } catch (err) {
+        warnings.push(`antigravity: could not refresh seat --agent file after startup delivery: ${(err as Error).message}`);
       }
     }
 
@@ -201,13 +279,68 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
       conversationId = validation.token;
     }
 
+    const paths = this.resolveSeatPaths(binding);
+    let stored: AntigravitySeatPermissionsRecord | null = null;
+    try {
+      stored = this.readStoredPermissions(paths);
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+
+    const seatRules = binding.antigravityPermissions ?? stored?.rules ?? null;
+    const mcp = binding.antigravityMcp ?? stored?.mcp ?? null;
+    const inheritMcp = mcp !== "none";
+
+    // Explicit mode in permissions.json or binding.permissionMode governs launch posture/mode.
+    let effectivePosture = binding.launchPosture;
+    let effectivePermissionMode = binding.permissionMode;
+    if (!effectivePermissionMode && stored?.mode) {
+      const mapped = mapAntigravityPermissionPolicy({ explicitMode: stored.mode });
+      effectivePosture = mapped.launchPosture;
+      effectivePermissionMode = mapped.permissionMode;
+    }
+
+    const compiledPermissions = compileAntigravitySettingsPermissions({
+      openrigHome: this.openrigHome,
+      seatRules,
+      homeDir: this.homeDir,
+    });
+
+    // Always materialize per-seat hooks.json and --agent before launch so agy allocates
+    // conversation_id before Turn 1 and isolates hooks/rules/skills/MCP per seat.
+    let agentName: string;
+    try {
+      if (!this.fs.exists(paths.hooksPath)) {
+        materializeAntigravityHooksJson({
+          targetHooksPath: paths.hooksPath,
+          nodeExecutable: this.nodeExecutable,
+          fsOps: this.fs,
+        });
+      }
+      const agent = materializeAntigravitySeatAgent({
+        paths,
+        inheritMcp,
+        homeDir: this.homeDir,
+        fsOps: this.fs,
+      });
+      agentName = binding.antigravityAgentName?.trim() || agent.agentName;
+    } catch (error) {
+      return {
+        ok: false,
+        error: `antigravity launch: failed to materialize per-seat --agent definition: ${(error as Error).message}`,
+      };
+    }
+
     const outcome = await this.launcher.launch({
       sessionName: binding.tmuxSession,
       cwd: binding.cwd,
+      seatRoot: paths.seatRoot,
+      agentName,
       model: binding.model,
       effort: binding.effort,
-      launchPosture: binding.launchPosture,
-      permissionMode: binding.permissionMode,
+      launchPosture: effectivePosture,
+      permissionMode: effectivePermissionMode,
+      permissions: compiledPermissions,
       launchWrapper: binding.launchWrapper,
       nodeId: binding.nodeId,
       generation: binding.launchGeneration,

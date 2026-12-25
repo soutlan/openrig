@@ -152,6 +152,9 @@ export class RigInstantiator {
             packageRefs: specNode.packageRefs,
           });
           nodeIdMap[specNode.id] = node.id;
+          if (specNode.runtime === "antigravity" && (specNode.antigravityPermissions !== undefined || specNode.antigravityMcp !== undefined)) {
+            persistAntigravitySpecPermissions({ rigId: rig.id, logicalId: specNode.id }, { rules: specNode.antigravityPermissions, mcp: specNode.antigravityMcp });
+          }
           opts?.recordCreated?.(rig.id, node.id);
           const defaultWarning = new NativePermissionStore(this.db).recordNewTeamDefault(node.id);
           if (defaultWarning) instantiateWarnings.push(defaultWarning);
@@ -348,6 +351,7 @@ import { planProjection, projectionRejections, claudeConflictTargetPath, project
 import { ProjectionManifestStore } from "./projection-manifest-store.js";
 import { StartupOrchestrator } from "./startup-orchestrator.js";
 import { NativePermissionStore } from "./native-permission-store.js";
+import { persistAntigravitySpecPermissions } from "./antigravity-permissions.js";
 import { PodRepository } from "./pod-repository.js";
 import { ProviderAccountAssignmentsRepository } from "./provider/provider-account-assignments.js";
 import { ProviderAccountRefsRepository, type AccountRef } from "./provider/provider-account-refs.js";
@@ -874,6 +878,9 @@ export class PodRigInstantiator {
               cwdOverride: opts?.cwdOverride,
             });
             opts?.recordCreated?.(materializedRigId, node.id);
+            if (member.runtime === "antigravity" && (member.antigravityPermissions !== undefined || member.antigravityMcp !== undefined)) {
+              persistAntigravitySpecPermissions({ rigId: materializedRigId, logicalId: qualifiedId }, { rules: member.antigravityPermissions, mcp: member.antigravityMcp });
+            }
             logicalIdToNodeId.set(qualifiedId, node.id);
             const assignedAccount = assignedAccounts.get(member);
             if (assignedAccount) this.recordStartedOnAccount(materializedRigId, node.id, deriveCanonicalSessionName(pod.id, member.id, currentRig.rig.name), assignedAccount);
@@ -2932,7 +2939,7 @@ export class PodRigInstantiator {
     // OPR.0.7.0.13 — a team seat's skills go to storage OpenRig owns for this rig and logical seat, not into the
     // person's project: for Claude, reached through the seat's own plugin; for Codex, through the catalog its per-seat
     // startup text delivers. Made for every Claude and Codex seat, so profile skills land there even with no loadout.
-    const seatRuntime = configResult.config.runtime === "claude-code" || configResult.config.runtime === "codex" || configResult.config.runtime === "omp-tui" ? configResult.config.runtime : undefined;
+    const seatRuntime = configResult.config.runtime === "claude-code" || configResult.config.runtime === "codex" || configResult.config.runtime === "omp-tui" || configResult.config.runtime === "antigravity" ? configResult.config.runtime : undefined;
     const seatSkills = seatRuntime ? seatSkillPaths({ rigId: input.rigId, logicalId: input.qualifiedId, runtime: seatRuntime }) : undefined;
     let loadoutReceipts = 0;
     if (seatSkills && seatRuntime === "claude-code") {
@@ -2972,7 +2979,7 @@ export class PodRigInstantiator {
     if (
       configResult.config.skillLoadout
       && this.deps.skillReconciler
-      && (configResult.config.runtime === "claude-code" || configResult.config.runtime === "codex" || configResult.config.runtime === "omp-tui")
+      && (configResult.config.runtime === "claude-code" || configResult.config.runtime === "codex" || configResult.config.runtime === "omp-tui" || configResult.config.runtime === "antigravity")
     ) {
       const reconcile = (selected: SkillLoadout) => this.deps.skillReconciler!({
         loadout: selected,

@@ -17,6 +17,19 @@ import {
   isValidAntigravityUuid,
   type AntigravitySeatLauncher,
 } from "./antigravity-launch.js";
+import {
+  compileAntigravitySettingsPermissions,
+  mapAntigravityPermissionPolicy,
+  readAntigravitySeatPermissions,
+  type AntigravitySeatPermissionsRecord,
+} from "../domain/antigravity-permissions.js";
+import {
+  defaultAntigravityProjectionFsOps,
+  materializeAntigravityHooksJson,
+  materializeAntigravitySeatAgent,
+  resolveAntigravitySeatStoragePaths,
+  type AntigravitySeatIdentity,
+} from "./antigravity-projection.js";
 
 export { type ResumeResult };
 
@@ -351,11 +364,35 @@ export function verifyAntigravityResumeTarget(
   return { ok: true, dbPath, workspacePaths };
 }
 
+export interface AntigravityResumeAdapterOpts {
+  homeDir?: string;
+  openrigHome?: string;
+  agentsDir?: string;
+  nodeExecutable?: string;
+  resolveSeatIdentity?: (nodeId: string) => AntigravitySeatIdentity | null;
+}
+
 export class AntigravityResumeAdapter {
+  private readonly homeDir?: string;
+  private readonly openrigHome?: string;
+  private readonly agentsDir?: string;
+  private readonly nodeExecutable?: string;
+  private readonly resolveSeatIdentity?: (nodeId: string) => AntigravitySeatIdentity | null;
+
   constructor(
     private readonly launcher: AntigravitySeatLauncher,
-    private readonly homeDir?: string,
-  ) {}
+    homeDirOrOpts?: string | AntigravityResumeAdapterOpts,
+  ) {
+    if (typeof homeDirOrOpts === "string" || homeDirOrOpts === undefined) {
+      this.homeDir = homeDirOrOpts;
+    } else {
+      this.homeDir = homeDirOrOpts.homeDir;
+      this.openrigHome = homeDirOrOpts.openrigHome;
+      this.agentsDir = homeDirOrOpts.agentsDir;
+      this.nodeExecutable = homeDirOrOpts.nodeExecutable;
+      this.resolveSeatIdentity = homeDirOrOpts.resolveSeatIdentity;
+    }
+  }
 
   canResume(resumeType: string | null, resumeToken: string | null): boolean {
     return resumeType === ANTIGRAVITY_RESUME_TYPE && !!resumeToken;
@@ -390,14 +427,71 @@ export class AntigravityResumeAdapter {
       };
     }
 
+    const seatIdentity = opts?.nodeId ? this.resolveSeatIdentity?.(opts.nodeId) ?? null : null;
+    const paths = resolveAntigravitySeatStoragePaths({
+      openrigHome: this.openrigHome,
+      stateRoot: this.launcher.stateRoot,
+      agentsDir: this.agentsDir,
+      seatIdentity,
+      sessionName: tmuxSessionName,
+    });
+
+    let stored: AntigravitySeatPermissionsRecord | null = null;
+    try {
+      stored = readAntigravitySeatPermissions(paths.permissionsPath);
+    } catch (error) {
+      return { ok: false, code: "attention_required", message: (error as Error).message };
+    }
+
+    let effectivePosture = resolvedPosture;
+    let effectivePermissionMode = opts?.permissionMode;
+    if (!effectivePermissionMode && stored?.mode) {
+      const mapped = mapAntigravityPermissionPolicy({ explicitMode: stored.mode });
+      effectivePosture = mapped.launchPosture;
+      effectivePermissionMode = mapped.permissionMode;
+    }
+
+    const permissions = compileAntigravitySettingsPermissions({
+      openrigHome: this.openrigHome,
+      seatRules: stored?.rules ?? null,
+      homeDir: this.homeDir,
+    });
+
+    let agentName: string;
+    try {
+      const fsOps = defaultAntigravityProjectionFsOps();
+      if (!fsOps.exists(paths.hooksPath)) {
+        materializeAntigravityHooksJson({
+          targetHooksPath: paths.hooksPath,
+          nodeExecutable: this.nodeExecutable,
+          fsOps,
+        });
+      }
+      const agent = materializeAntigravitySeatAgent({
+        paths,
+        inheritMcp: stored?.mcp !== "none",
+        homeDir: this.homeDir,
+        fsOps,
+      });
+      agentName = opts?.agentName?.trim() || agent.agentName;
+    } catch (error) {
+      return {
+        ok: false,
+        code: "resume_failed",
+        message: `Antigravity resume failed: could not materialize per-seat --agent definition (${(error as Error).message}).`,
+      };
+    }
+
     const outcome = await this.launcher.launch({
       sessionName: tmuxSessionName,
       cwd,
+      seatRoot: paths.seatRoot,
       model,
       effort,
-      launchPosture: resolvedPosture,
-      permissionMode: opts?.permissionMode,
-      agentName: opts?.agentName,
+      launchPosture: effectivePosture,
+      permissionMode: effectivePermissionMode,
+      permissions,
+      agentName,
       launchWrapper,
       nodeId: opts?.nodeId,
       generation: opts?.generation,

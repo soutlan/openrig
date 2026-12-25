@@ -3725,7 +3725,7 @@ export class RestoreOrchestrator {
       launchWrapper = isLaunchWrapperRuntime(runtime) ? readSeatLaunchWrapper(this.db, nodeId) : undefined;
       codexPermissions = override.codexPermissions;
       resolvedPosture = override.launchPosture ?? resolvedPosture;
-      permissionMode = override.permissionMode ?? (resolvedPosture === "auto" && runtime === "claude-code" ? "auto" : undefined);
+      permissionMode = override.permissionMode ?? (resolvedPosture === "auto" && (runtime === "claude-code" || runtime === "antigravity") ? "auto" : undefined);
     } catch (error) { return { kind: "failed", message: `Permission selection: ${(error as Error).message}` }; }
     const launchTail: [effort?: string | null, nonInterruptive?: boolean, kernelAuthority?: boolean, teamPermissionDefault?: boolean] = teamPermissionDefault
       ? [effort, nonInterruptive, false, true] : kernelAuthority
@@ -3884,7 +3884,7 @@ export class RestoreOrchestrator {
       return { kind: "failed", message: result.message };
     }
     if (this.antigravityResume?.canResume(resumeType, resumeToken)) {
-      const result = await this.antigravityResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort, launchWrapper, { nodeId, generation: launchGeneration });
+      const result = await this.antigravityResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort, launchWrapper, { nodeId, generation: launchGeneration, permissionMode });
       if (result.ok) {
         for (const note of result.warnings ?? []) warnings?.push(`${sessionName}: ${note}`);
         if (result.appliedLaunch && launchGeneration) this.appliedLaunchStore.recordGeneration(launchGeneration, result.appliedLaunch);

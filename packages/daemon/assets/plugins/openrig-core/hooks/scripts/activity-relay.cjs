@@ -62,12 +62,20 @@ function permissionModeField(runtime, providerPayload) {
 }
 
 function conversationFields(providerPayload, env) {
-  const sessionId = firstString(providerPayload.session_id, providerPayload.sessionId);
-  const transcriptPathPresent = Object.prototype.hasOwnProperty.call(providerPayload, "transcript_path");
+  const sessionId = firstString(
+    providerPayload.session_id,
+    providerPayload.sessionId,
+    providerPayload.conversationId,
+    providerPayload.conversation_id,
+  );
+  const hasSnakeTranscript = Object.prototype.hasOwnProperty.call(providerPayload, "transcript_path");
+  const hasCamelTranscript = Object.prototype.hasOwnProperty.call(providerPayload, "transcriptPath");
+  const transcriptPathPresent = hasSnakeTranscript || hasCamelTranscript;
+  const transcriptPath = hasSnakeTranscript ? providerPayload.transcript_path : providerPayload.transcriptPath;
   return {
     ...(sessionId ? { sessionId } : {}),
     transcriptPathPresent,
-    ...(transcriptPathPresent ? { transcriptPath: providerPayload.transcript_path } : {}),
+    ...(transcriptPathPresent ? { transcriptPath } : {}),
     claudeHook: firstString(env.CLAUDE_PROJECT_DIR) !== null,
   };
 }
@@ -160,6 +168,9 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
   );
 
   if ((!sessionName && !nodeId) || !runtime || !hookEvent) return null;
+  if (runtime === "antigravity" && hookEvent === "PreInvocation" && typeof providerPayload.invocationNum === "number" && providerPayload.invocationNum !== 0) {
+    return null;
+  }
 
   if (runtime === "claude-code" && hookEvent === "PermissionRequest") {
     // Passive observation only: discard all native tool data before transport. An absent/broken
@@ -200,6 +211,7 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
       providerPayload.notificationType,
       providerPayload.tool_name,
       providerPayload.toolName,
+      providerPayload.toolCall && typeof providerPayload.toolCall === "object" ? providerPayload.toolCall.name : null,
       providerPayload.source,
       providerPayload.matcher
     );
@@ -443,7 +455,12 @@ function buildSessionIdentityPayload(providerPayload, env = process.env, now = (
   );
   if (!hookEvent || hookEvent.toLowerCase() !== "sessionstart") return null;
 
-  const sessionId = firstString(providerPayload.session_id, providerPayload.sessionId);
+  const sessionId = firstString(
+    providerPayload.session_id,
+    providerPayload.sessionId,
+    providerPayload.conversationId,
+    providerPayload.conversation_id,
+  );
   if (!sessionId) return null;
 
   const sessionName = firstString(env.OPENRIG_SESSION_NAME, env.RIGGED_SESSION_NAME);
@@ -461,7 +478,10 @@ function buildSessionIdentityPayload(providerPayload, env = process.env, now = (
 
   // #1524 (a): whether the runtime sent transcript_path, and its raw value. Codex sends an explicit null for a
   // thread it never persists; the daemon tells that apart from an absent key, an empty string or a malformed value.
-  const transcriptPathPresent = Object.prototype.hasOwnProperty.call(providerPayload, "transcript_path");
+  const hasSnakeTranscript = Object.prototype.hasOwnProperty.call(providerPayload, "transcript_path");
+  const hasCamelTranscript = Object.prototype.hasOwnProperty.call(providerPayload, "transcriptPath");
+  const transcriptPathPresent = hasSnakeTranscript || hasCamelTranscript;
+  const transcriptPath = hasSnakeTranscript ? providerPayload.transcript_path : providerPayload.transcriptPath;
 
   return {
     eventFamily: "session_identity",
@@ -476,7 +496,7 @@ function buildSessionIdentityPayload(providerPayload, env = process.env, now = (
     hookPid: process.pid,
     sessionId,
     transcriptPathPresent,
-    ...(transcriptPathPresent ? { transcriptPath: providerPayload.transcript_path } : {}),
+    ...(transcriptPathPresent ? { transcriptPath } : {}),
     claudeHook: firstString(env.CLAUDE_PROJECT_DIR) !== null,
     occurredAt: now().toISOString(),
     ...remoteControlFields(runtime, env),
@@ -580,9 +600,12 @@ function settingsRelayReports(hookEvent, providerPayload, env = process.env) {
 function pluginRunIsRedundant(providerPayload, argv = process.argv, env = process.env) {
   if (!argv.includes("--from-plugin")) return false;
   const hookEvent = firstString(providerPayload.hookEvent, providerPayload.hookEventName, providerPayload.hook_event_name, providerPayload.event, providerPayload.eventName);
+  const runtime = firstString(env.OPENRIG_RUNTIME, env.RIGGED_RUNTIME);
   // Codex activity has one producer: OpenRig's managed inline hooks. The plugin supplies refocus and skills, but its
   // activity entries are no-ops. Do not infer merged native hook state here or bypass a person's inline-hook disable.
-  if (firstString(env.OPENRIG_RUNTIME, env.RIGGED_RUNTIME) === "codex") return true;
+  if (runtime === "codex") return true;
+  // Antigravity hooks run exclusively from the seat's own hooks.json; never suppress due to a sibling Claude seat's settings.
+  if (runtime === "antigravity") return false;
   return settingsRelayReports(hookEvent, providerPayload, env);
 }
 

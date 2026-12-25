@@ -224,7 +224,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   // rig-local declarations are not overwritten by discovery.
   let rejectedSkillsByBasename: Map<string, { path: string; reason: string }> = new Map();
   const scanCache = scanCacheFor(ctx.scanScope);
-  if (runtime === "claude-code" || runtime === "codex" || runtime === "pi" || runtime === "omp-tui") {
+  if (runtime === "claude-code" || runtime === "codex" || runtime === "pi" || runtime === "omp-tui" || runtime === "antigravity") {
     const discoveryPaths = {
       runtime: runtime as SkillRuntime,
       homedir: ctx.homedir ?? osHomedir(),
@@ -377,7 +377,7 @@ export function resolveNodeConfig(ctx: ResolutionContext): ResolutionResult {
   // A selected plugin's skills reach Claude Code and Codex seats through the managed
   // loadout, because neither runtime reads skills from the plugin folder projected into
   // the working directory. A skill the profile already selects keeps that source.
-  if (runtime === "claude-code" || runtime === "codex") {
+  if (runtime === "claude-code" || runtime === "codex" || runtime === "antigravity") {
     const selectedIds = new Set(selectedResult!.skills.map((skill) => skill.effectiveId));
     for (const plugin of selectedResult!.plugins) {
       const resource = plugin.resource as PluginResource;

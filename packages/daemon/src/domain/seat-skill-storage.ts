@@ -58,8 +58,8 @@ export function seatSkillPaths(key: SeatSkillKey, openrigHome: string = getOpenR
     root,
     pluginDir,
     pluginManifestPath: nodePath.join(pluginDir, ".claude-plugin", "plugin.json"),
-    // Claude reads skills through the generated plugin; a Codex seat's trees sit beside its catalog (no plugin).
-    skillsRoot: (key.runtime === "codex" || key.runtime === "omp-tui") ? nodePath.join(root, "skills") : nodePath.join(pluginDir, "skills"),
+    // Claude reads skills through the generated plugin; Codex, OMP and Antigravity seats keep trees in skills/ (no plugin).
+    skillsRoot: (key.runtime === "codex" || key.runtime === "omp-tui" || key.runtime === "antigravity") ? nodePath.join(root, "skills") : nodePath.join(pluginDir, "skills"),
     manifestPath: nodePath.join(root, "skill-loadout.json"),
     projectionsPath: nodePath.join(root, "skill-projections.json"),
     catalogPath: nodePath.join(root, "catalog.md"),
@@ -74,7 +74,7 @@ export function seatSkillName(skillId: string): string {
 /** Where the skill loadout reconciler keeps this seat's skills, and the name each is recorded with. */
 export function seatSkillLocation(paths: SeatSkillPaths, runtime: string = "claude-code"): SkillLoadoutLocation {
   // A Codex seat reads its skills by path from its catalog, so they keep their own names.
-  return { targetRoot: paths.skillsRoot, manifestPath: paths.manifestPath, qualifiedName: (runtime === "codex" || runtime === "omp-tui") ? (id) => id : seatSkillName,
+  return { targetRoot: paths.skillsRoot, manifestPath: paths.manifestPath, qualifiedName: (runtime === "codex" || runtime === "omp-tui" || runtime === "antigravity") ? (id) => id : seatSkillName,
     // The reconciler stages beside the skills folder and writes its manifest at the seat's root, both on the skills
     // folder's anchored path, so this one check covers every write and removal it makes there.
     refuseMutation: () => anchored(seatsAnchor(paths.root), paths.skillsRoot, "folder") && anchored(seatsAnchor(paths.root), paths.manifestPath, "file")
@@ -331,9 +331,9 @@ export function seatSkillPathsForNode(
   try {
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
-    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
+    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui" && row.runtime !== "antigravity")) return undefined;
     const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
-    if (row.runtime === "omp-tui") return paths;
+    if (row.runtime === "omp-tui" || row.runtime === "antigravity") return paths;
     // A Claude seat uses its storage once its plugin exists; a Codex seat once its catalog does.
     return fs.existsSync(row.runtime === "codex" ? paths.catalogPath : paths.pluginManifestPath) ? paths : undefined;
   } catch {
@@ -355,10 +355,10 @@ export function refusedSeatSkillsRootForNode(
   try {
     const row = db.prepare("SELECT rig_id, logical_id, runtime FROM nodes WHERE id = ?").get(nodeId) as
       { rig_id: string; logical_id: string; runtime: string | null } | undefined;
-    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui")) return undefined;
+    if (!row || (row.runtime !== "claude-code" && row.runtime !== "codex" && row.runtime !== "omp-tui" && row.runtime !== "antigravity")) return undefined;
     const paths = seatSkillPaths({ rigId: row.rig_id, logicalId: row.logical_id, runtime: row.runtime });
-    if (row.runtime === "omp-tui") {
-      const reason = seatSkillLocation(paths, "omp-tui").refuseMutation?.();
+    if (row.runtime === "omp-tui" || row.runtime === "antigravity") {
+      const reason = seatSkillLocation(paths, row.runtime).refuseMutation?.();
       return reason ? { skillsRoot: paths.skillsRoot, reason } : undefined;
     }
     const marker = row.runtime === "codex" ? paths.catalogPath : paths.pluginManifestPath;
@@ -404,12 +404,12 @@ export function seatSkillDiffers(source: string, target: string): boolean {
 
 /** Every Claude (or Codex) seat's skill folder under this OpenRig home, for the skills audit. They are seat output, never
  *  a source. */
-export function listSeatSkillRoots(openrigHome: string = getOpenRigHome(), runtime: "claude-code" | "codex" = "claude-code"): string[] {
+export function listSeatSkillRoots(openrigHome: string = getOpenRigHome(), runtime: "claude-code" | "codex" | "antigravity" = "claude-code"): string[] {
   const seats = nodePath.join(nodePath.resolve(openrigHome), "state", "seats");
   const dirs = (dir: string): string[] => {
     try { return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort(); } catch { return []; }
   };
-  const skills = runtime === "codex" ? ["codex", "skills"] : ["claude-code", "plugin", "skills"];
+  const skills = runtime === "codex" ? ["codex", "skills"] : runtime === "antigravity" ? ["antigravity", "skills"] : ["claude-code", "plugin", "skills"];
   return dirs(seats).flatMap((rig) => dirs(nodePath.join(seats, rig)).map((seat) => nodePath.join(seats, rig, seat, ...skills)))
     .filter((root) => fs.existsSync(root));
 }

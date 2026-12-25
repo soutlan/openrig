@@ -1,0 +1,70 @@
+{
+  "openrig-core": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "exec \"${OPENRIG_NODE:-node}\" \"${OPENRIG_PLUGIN_ROOT}/hooks/scripts/activity-relay.cjs\" --from-plugin",
+        "timeout": 5
+      },
+      {
+        "type": "command",
+        "command": "exec \"${OPENRIG_NODE:-node}\" \"${OPENRIG_PLUGIN_ROOT}/hooks/scripts/compaction-restore-bridge.cjs\" --runtime antigravity",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "exec \"${OPENRIG_NODE:-node}\" \"${OPENRIG_PLUGIN_ROOT}/hooks/scripts/activity-relay.cjs\" --from-plugin",
+        "timeout": 5
+      },
+      {
+        "type": "command",
+        "command": "exec \"${OPENRIG_NODE:-node}\" \"${OPENRIG_PLUGIN_ROOT}/hooks/scripts/compaction-restore-bridge.cjs\" --runtime antigravity",
+        "timeout": 5
+      },
+      {
+        "type": "command",
+        "command": "exec \"${OPENRIG_NODE:-node}\" \"${OPENRIG_PLUGIN_ROOT}/hooks/scripts/refocus.cjs\" --runtime antigravity",
+        "timeout": 60
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^ask_question$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"${OPENRIG_NODE:-node}\" \"${OPENRIG_PLUGIN_ROOT}/hooks/scripts/activity-relay.cjs\" --from-plugin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^ask_question$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"${OPENRIG_NODE:-node}\" \"${OPENRIG_PLUGIN_ROOT}/hooks/scripts/activity-relay.cjs\" --from-plugin",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "exec \"${OPENRIG_NODE:-node}\" \"${OPENRIG_PLUGIN_ROOT}/hooks/scripts/activity-relay.cjs\" --from-plugin",
+        "timeout": 5
+      },
+      {
+        "type": "command",
+        "command": "exec \"${OPENRIG_NODE:-node}\" \"${OPENRIG_PLUGIN_ROOT}/hooks/scripts/refocus.cjs\" --runtime antigravity",
+        "timeout": 60
+      }
+    ]
+  }
+}

@@ -9,6 +9,7 @@ import { validateSpecStatuslineThrottle } from "./claude-statusline-throttle.js"
 import { parsePoolBlock, poolProblemAdvisories } from "./seat-pool-spec.js";
 import { isClaudePluginChannel } from "./claude-plugin-channels.js";
 import { validateCodexMemberPermissions } from "./codex-member-permissions.js";
+import { validateAntigravityMcp, validateAntigravityPermissionRules } from "./antigravity-permissions.js";
 import type {
   LegacyRigSpec,
   LegacyRigSpecNode,
@@ -75,7 +76,7 @@ const RIG_KEYS = new Set([
 const POD_KEYS = new Set(["id", "label", "summary", "continuity_policy", "startup", "members", "edges", "cold_start"]);
 const MEMBER_KEYS = new Set([
   "id", "label", "agent_ref", "profile", "runtime", "codex_config_profile",
-  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
+  "model", "effort", "advisor", "role", "permission_policy", "claude_permissions", "claude_auto_mode", "claude_token", "claude_mcp", "codex_permissions", "antigravity_permissions", "antigravity_mcp", "launch_wrapper", "process_limits", "statusline_throttle", "claude_remote_control", "pool", "cwd", "restore_policy", "keep_alive",
   "compaction_strategy", "mechanic", "startup", "session_source", "starter_ref", "env", "cold_start",
   "agent_file", "append_system_prompt_file", "plugin_dirs", "plugin_channels",
 ]);
@@ -609,6 +610,16 @@ function validateMember(member: Record<string, unknown>, index: number, podPrefi
   if (member["codex_permissions"] !== undefined) {
     if (member["runtime"] !== "codex") errors.push(`${prefix}.codex_permissions: only valid when runtime is "codex"`);
     try { validateCodexMemberPermissions(member["codex_permissions"], `${prefix}.codex_permissions`); }
+    catch (error) { errors.push((error as Error).message); }
+  }
+  if (member["antigravity_permissions"] !== undefined) {
+    if (member["runtime"] !== "antigravity") errors.push(`${prefix}.antigravity_permissions: only valid when runtime is "antigravity"`);
+    try { validateAntigravityPermissionRules(member["antigravity_permissions"], `${prefix}.antigravity_permissions`); }
+    catch (error) { errors.push((error as Error).message); }
+  }
+  if (member["antigravity_mcp"] !== undefined) {
+    if (member["runtime"] !== "antigravity") errors.push(`${prefix}.antigravity_mcp: only valid when runtime is "antigravity"`);
+    try { validateAntigravityMcp(member["antigravity_mcp"], `${prefix}.antigravity_mcp`); }
     catch (error) { errors.push((error as Error).message); }
   }
   if (member["launch_wrapper"] !== undefined) {
@@ -1424,6 +1435,8 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
     ...(m["claude_token"] === undefined ? {} : { claudeTokenRef: specClaudeTokenRef(m["claude_token"], "claude_token") }),
     ...(m["claude_mcp"] === undefined ? {} : { claudeMcp: validateClaudeMcp(m["claude_mcp"]) }),
     ...(m["codex_permissions"] === undefined ? {} : { codexPermissions: validateCodexMemberPermissions(m["codex_permissions"]) }),
+    ...(m["antigravity_permissions"] === undefined ? {} : { antigravityPermissions: validateAntigravityPermissionRules(m["antigravity_permissions"]) }),
+    ...(m["antigravity_mcp"] === undefined ? {} : { antigravityMcp: validateAntigravityMcp(m["antigravity_mcp"]) }),
     ...(m["launch_wrapper"] === undefined ? {} : { launchWrapper: validateLaunchWrapper(m["launch_wrapper"]) }),
     ...(m["process_limits"] === undefined ? {} : { processLimits: validateProcessLimits(m["process_limits"]) }),
     ...(m["statusline_throttle"] === undefined ? {} : { statuslineThrottle: validateSpecStatuslineThrottle(m["statusline_throttle"]) }),
@@ -1488,7 +1501,7 @@ function normalizePod(raw: Record<string, unknown>): RigSpecPod {
 // -- Legacy flat-node RigSpec validation (pre-reboot) --
 // TODO: Remove when AS-T08b/AS-T12 migrate all consumers
 
-const LEGACY_KNOWN_RUNTIMES = new Set(["claude-code", "codex", "pi", "omp", "omp-tui"]);
+const LEGACY_KNOWN_RUNTIMES = new Set(["claude-code", "codex", "pi", "omp", "omp-tui", "antigravity"]);
 const LEGACY_KNOWN_RESTORE_POLICIES = new Set(["resume_if_possible", "relaunch_fresh", "checkpoint_only"]);
 
 export class LegacyRigSpecSchema {
@@ -1572,6 +1585,16 @@ export class LegacyRigSpecSchema {
         if (node["codex_permissions"] !== undefined) {
           if (node["runtime"] !== "codex") errors.push(`nodes.${nodeWhere}.codex_permissions: only valid when runtime is "codex"`);
           try { validateCodexMemberPermissions(node["codex_permissions"], `nodes.${nodeWhere}.codex_permissions`); }
+          catch (error) { errors.push((error as Error).message); }
+        }
+        if (node["antigravity_permissions"] !== undefined) {
+          if (node["runtime"] !== "antigravity") errors.push(`nodes.${nodeWhere}.antigravity_permissions: only valid when runtime is "antigravity"`);
+          try { validateAntigravityPermissionRules(node["antigravity_permissions"], `nodes.${nodeWhere}.antigravity_permissions`); }
+          catch (error) { errors.push((error as Error).message); }
+        }
+        if (node["antigravity_mcp"] !== undefined) {
+          if (node["runtime"] !== "antigravity") errors.push(`nodes.${nodeWhere}.antigravity_mcp: only valid when runtime is "antigravity"`);
+          try { validateAntigravityMcp(node["antigravity_mcp"], `nodes.${nodeWhere}.antigravity_mcp`); }
           catch (error) { errors.push((error as Error).message); }
         }
         if (node["launch_wrapper"] !== undefined) {
@@ -1663,6 +1686,8 @@ export class LegacyRigSpecSchema {
       ...(n["claude_token"] === undefined ? {} : { claudeTokenRef: specClaudeTokenRef(n["claude_token"], "claude_token") }),
       ...(n["claude_mcp"] === undefined ? {} : { claudeMcp: validateClaudeMcp(n["claude_mcp"]) }),
       ...(n["codex_permissions"] === undefined ? {} : { codexPermissions: validateCodexMemberPermissions(n["codex_permissions"]) }),
+      ...(n["antigravity_permissions"] === undefined ? {} : { antigravityPermissions: validateAntigravityPermissionRules(n["antigravity_permissions"]) }),
+      ...(n["antigravity_mcp"] === undefined ? {} : { antigravityMcp: validateAntigravityMcp(n["antigravity_mcp"]) }),
       ...(n["launch_wrapper"] === undefined ? {} : { launchWrapper: validateLaunchWrapper(n["launch_wrapper"]) }),
       ...(n["process_limits"] === undefined ? {} : { processLimits: validateProcessLimits(n["process_limits"]) }),
       ...(n["statusline_throttle"] === undefined ? {} : { statuslineThrottle: validateSpecStatuslineThrottle(n["statusline_throttle"]) }),

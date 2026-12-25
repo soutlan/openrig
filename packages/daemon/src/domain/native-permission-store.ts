@@ -5,6 +5,11 @@ import type Database from "better-sqlite3";
 import type { NodeBinding } from "./runtime-adapter.js";
 import { permissionBindingOverride, type NativePermissionSelection } from "./native-permission-selection.js";
 import { builtinLaunchPosture } from "./permission-policy/policy-ref.js";
+import {
+  mapAntigravityPermissionPolicy,
+  readAntigravitySeatPermissionsForNode,
+  resolveAntigravityLaunchOverride,
+} from "./antigravity-permissions.js";
 
 export interface StoredNativePermissionSelection extends NativePermissionSelection {
   actor: string;
@@ -206,7 +211,10 @@ export class NativePermissionStore {
    *  `target`: the target runtime's explicit selection (or none, to inherit policy) and its Codex profile, since the
    *  stored ones belong to the runtime being left. A Codex envelope, like Claude rules, stays with the seat and applies
    *  whenever it runs Codex, until an explicit mode replaces it. */
-  launchOverride(nodeId: string, runtime: string, target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "claudeNativeDefault" | "automaticPermissionFallback"> {
+  launchOverride(nodeId: string, runtime: string, target?: { selection: ProvenancedPermissionSelection | null; codexProfile: string | null }): Pick<NodeBinding, "launchPosture" | "permissionMode" | "kernelAuthority" | "teamPermissionDefault" | "claudePermissions" | "claudeAutoMode" | "codexPermissions" | "claudeNativeDefault" | "automaticPermissionFallback" | "antigravityPermissions" | "antigravityMcp"> {
+    if (runtime === "antigravity" && !target) {
+      return { kernelAuthority: false, teamPermissionDefault: false, ...resolveAntigravityLaunchOverride(this.db, nodeId) };
+    }
     const claudePermissions = runtime === "claude-code" ? readClaudePermissionRules(this.db, nodeId) : undefined;
     const claudeAutoMode = runtime === "claude-code" ? readClaudeAutoModeForLaunch(this.db, nodeId) : undefined;
     let selection: LaunchOverrideSelectionFact;
@@ -306,7 +314,13 @@ export class NativePermissionStore {
 
   private resolveBase(nodeId: string, runtime: string): ResolvedSeatPermission {
     const omp = runtime === "omp" || runtime === "omp-tui";
-    const floorMode = omp ? "always-ask" : runtime === "codex" ? "floor" : "acceptEdits";
+    const floorMode = omp ? "always-ask" : runtime === "codex" ? "floor" : runtime === "antigravity" ? "accept-edits" : "acceptEdits";
+    if (runtime === "antigravity") {
+      const storedMode = readAntigravitySeatPermissionsForNode(this.db, nodeId)?.record?.mode ?? null;
+      if (storedMode) {
+        return { source: "explicit", ...mapAntigravityPermissionPolicy({ explicitMode: storedMode }) };
+      }
+    }
     // Level 1: Explicit per-seat selection (records actor + reason, overrides member and rig)
     const explicit = this.read(nodeId);
     if (explicit && explicit.runtime !== runtime) {
@@ -371,7 +385,7 @@ export class NativePermissionStore {
       const effectivePosture = nodePosture ?? builtinLaunchPosture(memberPolicy);
 
       if (effectivePosture === "auto") {
-        if (runtime !== "claude-code") {
+        if (runtime !== "claude-code" && runtime !== "antigravity") {
           return {
             effectiveMode: omp ? "always-ask" : "floor",
             source: "member_spec",
@@ -393,6 +407,10 @@ export class NativePermissionStore {
           source: "member_spec",
           launchPosture: "full_bypass",
         };
+      }
+
+      if (runtime === "antigravity" && memberPolicy.trim() === "builtin:locked") {
+        return { effectiveMode: "locked", source: "member_spec", launchPosture: "floor", permissionMode: "locked" };
       }
 
       // effectivePosture === "floor" (e.g. builtin:locked, none, or custom floor policy)
@@ -420,7 +438,7 @@ export class NativePermissionStore {
       const posture = effectiveRigPosture ?? "floor";
 
       if (posture === "auto") {
-        if (runtime !== "claude-code") {
+        if (runtime !== "claude-code" && runtime !== "antigravity") {
           return {
             effectiveMode: omp ? "always-ask" : "floor",
             source: "rig_spec",
@@ -442,6 +460,10 @@ export class NativePermissionStore {
           source: "rig_spec",
           launchPosture: "full_bypass",
         };
+      }
+
+      if (runtime === "antigravity" && rigPolicy?.trim() === "builtin:locked") {
+        return { effectiveMode: "locked", source: "rig_spec", launchPosture: "floor", permissionMode: "locked" };
       }
 
       // posture === "floor" (e.g. builtin:locked, none)
@@ -467,7 +489,7 @@ export class NativePermissionStore {
   apply(binding: NodeBinding, runtime: string): NodeBinding {
     const override = this.launchOverride(binding.nodeId, runtime);
     const effectivePosture = override.launchPosture ?? binding.launchPosture;
-    const permissionMode = override.permissionMode ?? (effectivePosture === "auto" && runtime === "claude-code" ? "auto" : undefined);
+    const permissionMode = override.permissionMode ?? (effectivePosture === "auto" && (runtime === "claude-code" || runtime === "antigravity") ? "auto" : undefined);
     return {
       ...binding,
       ...override,

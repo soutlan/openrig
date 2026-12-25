@@ -72,7 +72,7 @@ function clearPending(state) {
 function runtime() {
   const index = process.argv.indexOf("--runtime");
   const value = index >= 0 ? process.argv[index + 1] : null;
-  return value === "codex" || value === "omp" ? value : "claude";
+  return value === "codex" || value === "omp" || value === "antigravity" ? value : "claude";
 }
 
 function enabled(value, fallback = true) {
@@ -159,7 +159,7 @@ function readConfiguredContent(home) {
 // runtime's default below applies. A runtime defaults on only once a native run has shown the packet
 // reaching the agent and leading to the right next action; neither has yet. With it off, every path
 // below is unchanged.
-const WORK_PACKET_DEFAULT = { claude: false, codex: false, omp: false };
+const WORK_PACKET_DEFAULT = { claude: false, codex: false, omp: false, antigravity: false };
 function workPacketEnabled() {
   return enabled(process.env.OPENRIG_REFOCUS_WORK_PACKET, WORK_PACKET_DEFAULT[runtime()] === true);
 }
@@ -618,14 +618,22 @@ function runsForThisSeatsProject(env = process.env) {
 
   let input = {};
   try { input = JSON.parse((await readStdin()) || "{}") || {}; } catch {}
-  const event = input.hook_event_name || "UserPromptSubmit";
   const harness = runtime();
+  const rawEvent = input.hook_event_name || input.hookEventName || "UserPromptSubmit";
+  if (harness === "antigravity" && rawEvent === "PreInvocation" && typeof input.invocationNum === "number" && input.invocationNum !== 0) {
+    process.exit(0);
+  }
+  const event = harness === "antigravity" && rawEvent === "PreInvocation" ? "UserPromptSubmit" : rawEvent;
   const prepareForOmp = harness === "omp" && event === "UserPromptSubmit" && input.omp_prepare === true;
   const acceptForOmp = harness === "omp" && event === "OmpRefocusAccepted";
 
   // The acknowledgement is never an actionable restore turn. The managed
   // marker below also holds earlier/later peer messages, not just this prompt.
-  const rawPrompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+  const rawPrompt = typeof input.prompt === "string"
+    ? input.prompt.trim()
+    : typeof input.lastUserInput === "string"
+      ? input.lastUserInput.trim()
+      : "";
   // Claude can wrap a complete submitted message as pasted content. Unwrap only
   // that envelope; a peer quoting a restore request is still an ordinary prompt.
   // Check the delimiters separately: overlapping whitespace/wildcard matches can
@@ -666,7 +674,7 @@ function runsForThisSeatsProject(env = process.env) {
     : input.transcriptPath
       ? path.basename(input.transcriptPath, ".jsonl")
       : null;
-  const identity = firstString(input.session_id, input.sessionId, transcriptIdentity);
+  const identity = firstString(input.session_id, input.sessionId, input.conversationId, input.conversation_id, transcriptIdentity);
 
   // Bounded, deterministic, collision-stable key: lossy sanitization or truncation
   // appends a stable short hash of the full pre-sanitization identity, so distinct
@@ -939,13 +947,23 @@ function runsForThisSeatsProject(env = process.env) {
     additionalContext = bounded.text;
     contextOutput = bounded.output;
   }
-  const output = JSON.stringify({
-    ...(prepareForOmp ? { ompRevision: state.pendingRevision, ompComplete: !failed } : {}),
-    hookSpecificOutput: {
-      hookEventName: "UserPromptSubmit",
-      additionalContext,
-    },
-  });
+  const output = harness === "antigravity"
+    ? JSON.stringify({
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: additionalContext,
+            },
+          },
+        ],
+      })
+    : JSON.stringify({
+        ...(prepareForOmp ? { ompRevision: state.pendingRevision, ompComplete: !failed } : {}),
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext,
+        },
+      });
   // Reserve the existing completion guard before emitting. Acquiring it only in
   // the stdout callback can leave a delivered revision pending when it is busy.
   const finish = claimed ? openRefocusState(stateFile) : null;

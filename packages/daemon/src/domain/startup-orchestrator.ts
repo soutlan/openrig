@@ -592,7 +592,7 @@ export class StartupOrchestrator {
     }
     // OPR.0.7.0.13 (Codex C2): a Codex seat with its own storage gets its skills there, and its catalog, rebuilt after
     // this launch's projection, is what its per-seat startup text delivers.
-    if (input.adapter.runtime === "omp-tui" && !input.binding.seatSkillsRoot) {
+    if ((input.adapter.runtime === "omp-tui" || input.adapter.runtime === "antigravity") && !input.binding.seatSkillsRoot) {
       const storage = seatSkillPathsForNode(this.db, input.nodeId);
       if (storage) input = { ...input, binding: { ...input.binding, seatSkillsRoot: storage.skillsRoot } };
     }
@@ -707,7 +707,7 @@ export class StartupOrchestrator {
         && entry.resourceType === CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE);
       input = { ...input, binding: { ...input.binding, claudeActivitySelected } };
     }
-    if (!(input.preserveStartupContext && (input.adapter.runtime === "claude-code" || input.adapter.runtime === "omp-tui") && input.plan.entries.length === 0)) try {
+    if (!(input.preserveStartupContext && (input.adapter.runtime === "claude-code" || input.adapter.runtime === "omp-tui" || input.adapter.runtime === "antigravity") && input.plan.entries.length === 0)) try {
       const skip = input.replaySkip;
       const projectedPlan = skip && skip.entryIds.size > 0
         ? { ...projectionPlan, entries: projectionPlan.entries.filter((e) => !(e.category === "skill" && skip.entryIds.has(e.effectiveId))) }
