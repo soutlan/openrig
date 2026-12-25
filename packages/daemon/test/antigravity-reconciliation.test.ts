@@ -218,6 +218,60 @@ describe("Antigravity activity evidence stays verified, ordered and consistent",
     });
   });
 
+  describe("P1-6: an open ask_question outlives everything that runs beside it", () => {
+    const unread = async () => { sidecar = null; for (let i = 0; i < 4; i++) await poll(); };
+
+    it("survives an unrelated tool, its permission prompt and a reconciled clear", async () => {
+      await hook("PreToolUse", { subtype: "ask_question" });
+      nowMs += 1_000;
+      await hook("PreToolUse", { subtype: "run_command" });
+      expectBoth("elicitation_dialog");
+      nowMs += 1_000;
+      await hook("PermissionPromptConfirmed", { subtype: "tool_confirmation" });
+      expectBoth("permission_prompt");
+      nowMs += 1_000;
+      sidecar = sample({ agent_state: "tool_use" });
+      await poll();
+      expectBoth("elicitation_dialog");
+      await unread();
+      expectBoth("elicitation_dialog");
+    });
+
+    it("survives a relayed clear and many other tools", async () => {
+      await hook("PreToolUse", { subtype: "ask_question" });
+      for (let i = 0; i < 40; i++) {
+        nowMs += 100;
+        await hook(i % 2 ? "PostToolUse" : "PreToolUse", { subtype: "run_command" });
+      }
+      await hook("PermissionPromptConfirmed", { subtype: "tool_confirmation" });
+      nowMs += 1_000;
+      await hook("PermissionPromptCleared", { subtype: "tool_confirmation" });
+      await unread();
+      expectBoth("elicitation_dialog");
+    });
+
+    it.each([
+      ["its answer", "PostToolUse", { subtype: "ask_question" }],
+      ["the end of its turn", "Stop", { fullyIdle: true }],
+      ["the next turn", "PreInvocation", {}],
+    ])("is over after %s, and nothing later raises it again", async (_name, event, extra) => {
+      await hook("PreToolUse", { subtype: "ask_question" });
+      nowMs += 1_000;
+      await hook("Stop", { fullyIdle: false });
+      expectBoth("elicitation_dialog");
+      nowMs += 1_000;
+      await hook(event, extra);
+      expectBoth(null);
+      nowMs += 1_000;
+      await hook("PermissionPromptConfirmed", { subtype: "tool_confirmation" });
+      nowMs += 1_000;
+      sidecar = sample({ agent_state: "working" });
+      await poll();
+      await unread();
+      expectBoth(null);
+    });
+  });
+
   describe("P1-7: a newer hook boundary outranks an older statusLine sample", () => {
     it("reads running right after PreInvocation, until a strictly newer sample", async () => {
       sidecar = sample();

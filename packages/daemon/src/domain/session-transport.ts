@@ -24,7 +24,7 @@ import {
   inspectAntigravityComposerInput,
   verifyAntigravityForegroundProcess,
 } from "../adapters/antigravity-pane-classifier.js";
-import { antigravityOverrideCheck, antigravityPaneVeto } from "./antigravity-delivery.js";
+import { antigravityOverrideCheck, antigravityPaneUnread, antigravityPaneVeto } from "./antigravity-delivery.js";
 import {
   composerContainsOwnedText,
   composerNumberedChoicePattern,
@@ -4603,6 +4603,9 @@ export class SessionTransport {
               : ` A message must not select or approve it.${promptRoute(sessionName, readiness)}${clearAttentionHint(sessionName, readiness.reason)}`} No text was sent.`,
           };
         }
+      } else if (antigravityPaneUnread(runtime, readiness) && !overrideBeforePaste && opts?.typeWithoutChecking !== true) {
+        return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "target_activity_unknown", activity: readiness,
+          error: `Refused: the pane of '${sessionName}' could not be read (${readiness.reason}), so an open prompt or an unsent draft there can't be ruled out. No text was sent.` };
       } else if (readiness.state === "unknown") {
         // OPR.0.4.3.28 correction — INVERT the fail-closed-on-unknown default. Absent/stale/failed
         // telemetry is NOT positive picker evidence, so the send PROCEEDS. Diagnose the producer link
@@ -5385,7 +5388,8 @@ export class SessionTransport {
   }
 
   /** Shell label without positive native proof; not proof of an idle shell or stopped agent.
-   * Null when no shell label is observed, or the expected native process is verified. */
+   * Null when no shell label is observed, or the expected native process is verified. Antigravity is always proven:
+   * tmux names a suspended `agy` as the foreground command too. */
   private async unverifiedShellForeground(sessionName: string, runtime: string, pane: string | null, resumeToken: string | null,
     rotation: ClaudeResumeRotation | null = null): Promise<string | null> {
     let paneCommand: string | null;
@@ -5393,7 +5397,13 @@ export class SessionTransport {
     try {
       paneCommand = await this.tmuxAdapter.getPaneCommand(readTarget);
     } catch {
-      return null;
+      if (runtime !== "antigravity") return null;
+      paneCommand = null;
+    }
+    if (runtime === "antigravity") {
+      const verified = await verifyAntigravityForegroundProcess({ target: readTarget, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+      if (verified.ok && await this.tmuxAdapter.getPanePid(readTarget).catch(() => null) === verified.panePid) return null;
+      return paneCommand?.replace(/^-/, "") || "an unreadable command";
     }
     const nativeCodexHost = runtime === "codex" && (this.tmuxAdapter.isNativeWindows || process.platform === "win32")
       && isWindowsShellHost(paneCommand ?? "");
@@ -5405,10 +5415,6 @@ export class SessionTransport {
       const native = await verifyCodexPaneProcess({ target: readTarget, tmux: this.tmuxAdapter,
         listProcesses: this.listProcesses, expectedToken: resumeToken, rotation });
       if (native && await this.tmuxAdapter.getPanePid(pane).catch(() => null) === native.panePid) return null;
-    }
-    if (runtime === "antigravity" && pane) {
-      const verified = await verifyAntigravityForegroundProcess({ target: readTarget, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
-      if (verified.ok && await this.tmuxAdapter.getPanePid(pane).catch(() => null) === verified.panePid) return null;
     }
     return paneCommand.replace(/^-/, "");
   }

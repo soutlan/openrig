@@ -36,6 +36,7 @@ describe("Antigravity in-place restart stops nothing it can't prove safe to stop
   let screen: string | null;
   let sidecar: Record<string, unknown> | null;
   let remainOnExit: string;
+  let onList: () => void;
   let launcher: InPlaceAntigravityLauncher;
   let relaunch: ReturnType<typeof vi.fn>;
   let signalPid: ReturnType<typeof vi.fn>;
@@ -66,6 +67,7 @@ describe("Antigravity in-place restart stops nothing it can't prove safe to stop
     screen = AGY_IDLE_SCREEN;
     sidecar = sample();
     remainOnExit = "off";
+    onList = () => {};
     signalPid = vi.fn(async () => { rows = shellPane(); return { ok: true as const }; });
     signalPane = vi.fn(async () => { rows = []; return { ok: true as const }; });
     relaunch = vi.fn(async () => {
@@ -100,7 +102,7 @@ describe("Antigravity in-place restart stops nothing it can't prove safe to stop
         capturePaneContent: async () => { if (screen === null) throw new Error("capture failed"); return screen; },
       } as never,
       antigravity: launcher,
-      listProcesses: async () => rows,
+      listProcesses: async () => { onList(); return rows; },
       timing: { pollMs: 1, timeoutMs: 20, sleep: async () => { nowMs += 5; } },
       now: () => new Date(nowMs),
       homeDir: home,
@@ -149,6 +151,9 @@ describe("Antigravity in-place restart stops nothing it can't prove safe to stop
       ["an earlier process", { sampled_at: "2026-12-25T11:00:00.000Z" }],
       ["a working agent", { agent_state: "working" }],
       ["a pending confirmation", { tool_confirmation_pending: true }],
+      ["no session", { session_name: undefined }],
+      ["another session", { session_name: "other@demo" }],
+      ["idleness an hour ago", { sampled_at: "2026-12-25T11:00:00.000Z" }],
     ])("refuses an idle pane whose sidecar reports %s", async (_name, fields) => {
       sidecar = sample(fields);
       expect(await run()).toMatchObject({ ok: false, code: "not_idle" });
@@ -177,6 +182,39 @@ describe("Antigravity in-place restart stops nothing it can't prove safe to stop
       }
     });
 
+    it.each(["shell_backed", "direct_native"])("sees what changes while the process is being proven (%s)", async (shape) => {
+      if (shape === "direct_native") makeDirect();
+      const changes: Array<() => void> = [
+        () => { screen = AGY_DRAFT_SCREEN; },
+        () => { sidecar = sample({ agent_state: "working" }); },
+        () => { sidecar = sample({ session_name: undefined }); },
+        () => { sidecar = sample({ sampled_at: new Date(nowMs - 11 * 60_000).toISOString() }); },
+      ];
+      for (const change of changes) {
+        const before = { screen, sidecar };
+        let prepared = false;
+        vi.mocked(launcher.prepareRestart).mockImplementation(async (_b, opts) => {
+          if (opts.preview === false) prepared = true;
+          return { ok: true, command: "agy", core: "agy", agentName: "openrig-lead", settingsPath: "/s.json", appliedLaunch: APPLIED, warnings: [] };
+        });
+        let samples = 0;
+        // The proof's second look at the process table, the last thing awaited before the screen is read again.
+        onList = () => { if (prepared && ++samples === 2) change(); };
+        expect(await run()).toMatchObject({ ok: true, outcome: "not_started", message: expect.stringContaining("Nothing was stopped") });
+        expect(samples).toBe(2);
+        onList = () => {};
+        nothingStopped();
+        ({ screen, sidecar } = before);
+      }
+    });
+
+    it("refuses a day-old idle sidecar of a process that has run for longer", async () => {
+      rows = agyPane("2026-12-23T12:00:00.000Z");
+      sidecar = sample({ sampled_at: "2026-12-24T12:00:00.000Z" });
+      expect(await run()).toMatchObject({ ok: false, code: "not_idle", message: expect.stringContaining("not recent") });
+      nothingStopped();
+    });
+
     it("doesn't relaunch once the conversation can no longer be resumed", async () => {
       signalPid.mockImplementation(async () => { rows = shellPane(); fs.rmSync(conversationDb); return { ok: true }; });
       expect(await run()).toMatchObject({ ok: true, outcome: "incomplete", message: expect.stringContaining("nothing was relaunched") });
@@ -193,6 +231,12 @@ describe("Antigravity in-place restart stops nothing it can't prove safe to stop
     ])("refuses an agy that is %s", async (_name, pane, reason) => {
       rows = pane();
       expect(await run()).toMatchObject({ ok: false, code: "resume_binding_unverified", detail: { process: reason } });
+      nothingStopped();
+    });
+
+    it("stops nothing while the agy's run state can't be read", async () => {
+      rows = agyPane(OLD_START, { state: null });
+      expect(await run()).toMatchObject({ ok: true, outcome: "not_started", message: expect.stringContaining("agy_state_unreadable") });
       nothingStopped();
     });
 

@@ -11,6 +11,7 @@ import type { ClaudeLaunchFenceSnapshot, SessionRegistry } from "../domain/sessi
 import type { HarnessLaunchResult, NodeBinding } from "../domain/runtime-adapter.js";
 import type { PersistedEvent, RigEvent } from "../domain/types.js";
 import type { AppliedLaunchObservation } from "../domain/permission-drift.js";
+import { FRESHNESS_THRESHOLD_MS } from "../domain/context-usage-store.js";
 import { AppliedLaunchObservationStore } from "../domain/applied-launch-observation-store.js";
 import { listNativeProcessesOrThrow, type NativeProcessLister, type NativeProcessRow } from "../domain/native-process-lineage.js";
 import { isShellForeground } from "../domain/shell-classifier.js";
@@ -533,6 +534,7 @@ export class AntigravityInPlaceRestart {
         generation,
         processStartedAt: input.process.startedAt,
         expectedConversationId: conversationId,
+        idleProof: { nowMs: this.now().getTime(), maxAgeMs: FRESHNESS_THRESHOLD_MS },
       }),
     };
   }
@@ -547,8 +549,10 @@ export class AntigravityInPlaceRestart {
   }
 
   /**
-   * The last look before a signal, after every await that prepared the relaunch: the same foreground process, the same
-   * stored conversation, still idle with an empty composer, and a conversation DB that can still be resumed here.
+   * The last look before a signal, after every await that prepared the relaunch: the same foreground process, then still
+   * idle with an empty composer, the same stored conversation, and a conversation DB that can still be resumed here.
+   * The process proof takes time in which someone can start typing, so the screen and sidecar are read after it, and
+   * nothing is awaited once they are.
    */
   private async recheckBeforeStop(
     target: AntigravityRestartTarget,
@@ -557,16 +561,16 @@ export class AntigravityInPlaceRestart {
   ): Promise<string | null> {
     const conversationId = observed.report.conversation.requested;
     const pane = observed.report.pane;
-    const idle = this.checkIdleForCutover(await this.readIdleEvidence({
-      target, pane, process: observed.agyProcess, generation, conversationId,
-    }));
-    if (idle) return idle;
     const proof = await proveAntigravityPaneProcess({
       target: pane, tmux: this.deps.tmux, listProcesses: this.listProcesses, expectedPanePid: observed.panePid,
     });
     if (!proof.ok || !sameAntigravityProcess(proof.process, observed.agyProcess)) {
       return `The pane's agy process is no longer the one planned for (${proof.ok ? "process_changed" : proof.reason})`;
     }
+    const idle = this.checkIdleForCutover(await this.readIdleEvidence({
+      target, pane, process: observed.agyProcess, generation, conversationId,
+    }));
+    if (idle) return idle;
     if (this.readStoredConversationId(target.sessionId) !== conversationId) return "The seat's stored conversation changed";
     if ((this.deps.sessionRegistry.currentOccupantTenure(target.seat.nodeId)?.generationUuid ?? null) !== generation) {
       return "The seat's occupant changed";

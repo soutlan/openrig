@@ -493,6 +493,8 @@ export function verifyAntigravitySidecarForProcess(
     generation?: string | null;
     processStartedAt?: string | null;
     expectedConversationId?: string | null;
+    /** The sample must stand on its own as proof of idleness now: it names this session and a known occupant, and is recent. */
+    idleProof?: { nowMs: number; maxAgeMs: number };
   },
 ): AntigravitySidecarVerification {
   if (!sidecar) {
@@ -504,11 +506,17 @@ export function verifyAntigravitySidecarForProcess(
   if (sidecar.session_name && sidecar.session_name !== opts.sessionName) {
     return { ok: false, ready: false, conversationId: null, agentState: null, code: "awaiting_runtime", reason: "Antigravity sidecar belongs to a different session" };
   }
+  if (opts.idleProof && (!sidecar.session_name || !opts.generation)) {
+    return { ok: false, ready: false, conversationId: null, agentState: null, code: "awaiting_runtime", reason: "Antigravity sidecar's session or occupant could not be verified" };
+  }
   if (opts.generation && sidecar.occupant_generation !== opts.generation) {
     return { ok: false, ready: false, conversationId: null, agentState: null, code: "awaiting_runtime", reason: "Antigravity sidecar generation does not match current occupant" };
   }
   if (!sidecar.sampled_at || !Number.isFinite(Date.parse(sidecar.sampled_at))) {
     return { ok: false, ready: false, conversationId: null, agentState: null, code: "awaiting_runtime", reason: "Antigravity sidecar has no valid sampled_at timestamp" };
+  }
+  if (opts.idleProof && !(Math.abs(opts.idleProof.nowMs - Date.parse(sidecar.sampled_at)) <= opts.idleProof.maxAgeMs)) {
+    return { ok: false, ready: false, conversationId: null, agentState: null, code: "awaiting_runtime", reason: "Antigravity sidecar sample is not recent" };
   }
   if (!opts.processStartedAt) {
     return { ok: false, ready: false, conversationId: null, agentState: null, code: "awaiting_runtime", reason: "Antigravity process start time could not be verified" };

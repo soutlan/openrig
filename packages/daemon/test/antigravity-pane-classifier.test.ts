@@ -240,8 +240,8 @@ describe("Antigravity pane classifier, prompt cards, composer draft guard, and p
         getPaneCommand: async () => "agy",
       },
       listProcesses: async () => [
-        { pid: 1000, ppid: 1, pgid: 1000, tpgid: 1001, command: "-zsh", executableName: "zsh" },
-        { pid: 1001, ppid: 1000, pgid: 1001, tpgid: 1001, command: "agy --no-server --agent seat-a", executableName: "agy", startedAt: "2026-12-25T10:00:00Z" },
+        { pid: 1000, ppid: 1, pgid: 1000, tpgid: 1001, command: "-zsh", executableName: "zsh", state: "S" },
+        { pid: 1001, ppid: 1000, pgid: 1001, tpgid: 1001, command: "agy --no-server --agent seat-a", executableName: "agy", state: "S", startedAt: "2026-12-25T10:00:00Z" },
       ],
     });
     expect(ok).toMatchObject({ ok: true, panePid: 1000, process: { pid: 1001 } });
@@ -334,8 +334,8 @@ describe("Antigravity pane classifier, prompt cards, composer draft guard, and p
         tmuxAdapter: tmuxAdapter as never,
         eventBus,
         listProcesses: async () => [
-          { pid: 1000, ppid: 1, pgid: 1000, tpgid: 1001, command: "-zsh", executableName: "zsh" },
-          { pid: 1001, ppid: 1000, pgid: 1001, tpgid: 1001, command: "agy --no-server", executableName: "agy" },
+          { pid: 1000, ppid: 1, pgid: 1000, tpgid: 1001, command: "-zsh", executableName: "zsh", state: "S" },
+          { pid: 1001, ppid: 1000, pgid: 1001, tpgid: 1001, command: "agy --no-server", executableName: "agy", state: "S", startedAt: "2026-12-25T10:00:00Z" },
         ],
       });
 

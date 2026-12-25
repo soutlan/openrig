@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { verifyAntigravityForegroundProcess } from "../src/adapters/antigravity-pane-classifier.js";
 import {
@@ -63,9 +64,36 @@ describe("Antigravity foreground process proof (P1-4)", () => {
 
   it("uses the run state read separately where the process table has none (macOS)", async () => {
     const readStates = vi.fn(async () => new Map([[1000, "Ss"], [1001, "T+"]]));
-    expect(await proveAntigravityPaneProcess({ target: "%1", tmux, listProcesses: async () => agyPane(STARTED), readStates }))
+    const listProcesses = async () => agyPane(STARTED, { state: null });
+    expect(await proveAntigravityPaneProcess({ target: "%1", tmux, listProcesses, readStates }))
       .toEqual({ ok: false, reason: "agy_suspended" });
     expect(readStates).toHaveBeenCalledWith([1000, 1001]);
+    readStates.mockResolvedValue(new Map([[1000, "Ss"], [1001, "S+"]]));
+    expect(await proveAntigravityPaneProcess({ target: "%1", tmux, listProcesses, readStates })).toMatchObject({ ok: true, process: { pid: 1001 } });
+  });
+
+  it("refuses a run state that is missing, unreadable or unrecognized", async () => {
+    const listProcesses = async () => agyPane(STARTED, { state: null });
+    const unread: Array<() => Promise<ReadonlyMap<number, string>>> = [
+      async () => new Map(), async () => new Map([[1000, "Ss"]]), async () => { throw new Error("ps failed"); }];
+    for (const readStates of unread) {
+      expect(await proveAntigravityPaneProcess({ target: "%1", tmux, listProcesses, readStates })).toEqual({ ok: false, reason: "agy_state_unreadable" });
+    }
+    expect(await proveAntigravityPaneProcess({ target: "%1", tmux, listProcesses: async () => agyPane(STARTED, { state: "?" }) }))
+      .toEqual({ ok: false, reason: "agy_suspended" });
+  });
+
+  it.skipIf(process.platform === "win32")("reads the real run state by default, whichever lister supplied the table", async () => {
+    const child = spawn("sleep", ["30"], { stdio: "ignore" });
+    try {
+      const rows: NativeProcessRow[] = [{ ...agyPane(STARTED, { state: null })[1]!, pid: child.pid!, ppid: 1, pgid: child.pid!, tpgid: child.pid! }];
+      const prove = () => proveAntigravityPaneProcess({ target: "%1", tmux: { getPanePid: async () => child.pid! }, listProcesses: async () => rows });
+      await vi.waitFor(async () => expect(await prove()).toMatchObject({ ok: true }), 5_000);
+      child.kill("SIGSTOP");
+      await vi.waitFor(async () => expect(await prove()).toEqual({ ok: false, reason: "agy_suspended" }), 5_000);
+    } finally {
+      child.kill("SIGKILL");
+    }
   });
 
   it("tells a hook's own agy from one that exited and one that can't be seen", () => {
