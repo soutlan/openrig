@@ -1531,7 +1531,9 @@ export class ClaudeCompactionEnforcer {
     if (waiting) {
       const waitDetail = this.spec.runtime === "codex"
         ? `OpenRig owes this seat its ${step} once Codex's native rollout confirms compaction for this conversation after this /compact was written. If confirmation has not arrived by ${new Date(waiting.writeAt + this.compactSignalWaitMs).toISOString()} (${Math.round(this.compactSignalWaitMs / 60_000)} minutes after the write), the attempt ends unconfirmed and nothing is sent; a native compaction record arriving before ${new Date(waiting.writeAt + this.lateCompactSignalWatchMs).toISOString()} still gets the ${step} once.`
-        : `OpenRig owes this seat its ${step} once the seat reports its compaction (a SessionStart hook with source compact, from this occupant, after this /compact was written), or once the seat's transcript shows this /compact's compaction boundary. If neither has come by ${new Date(waiting.writeAt + this.compactSignalWaitMs).toISOString()} (${Math.round(this.compactSignalWaitMs / 60_000)} minutes after the write), the attempt ends unconfirmed and nothing is sent, unless the transcript shows this /compact still queued behind a turn (it then waits until ${new Date(waiting.writeAt + this.lateCompactSignalWatchMs).toISOString()}) or already run (it then waits ${Math.round(this.compactRunGraceMs / 60_000)} minutes from the run for its boundary); a report or boundary that arrives later still gets the ${step} once.`;
+        : this.spec.runtime === "antigravity"
+          ? `OpenRig owes this seat its ${step} once Antigravity confirms compaction for this conversation via USER_INPUT("/compact") + CHECKPOINT (DONE) in transcript_full.jsonl (or conversations/<id>.db) paired with Stop(TERMINAL_CUSTOM_HOOK) after this /compact was written. If confirmation has not arrived by ${new Date(waiting.writeAt + this.compactSignalWaitMs).toISOString()} (${Math.round(this.compactSignalWaitMs / 60_000)} minutes after the write), the attempt ends unconfirmed and nothing is sent (or waits ${Math.round(this.compactRunGraceMs / 60_000)} minutes from /compact if it already started); a CHECKPOINT confirmation arriving before ${new Date(waiting.writeAt + this.lateCompactSignalWatchMs).toISOString()} still gets the ${step} once.`
+          : `OpenRig owes this seat its ${step} once the seat reports its compaction (a SessionStart hook with source compact, from this occupant, after this /compact was written), or once the seat's transcript shows this /compact's compaction boundary. If neither has come by ${new Date(waiting.writeAt + this.compactSignalWaitMs).toISOString()} (${Math.round(this.compactSignalWaitMs / 60_000)} minutes after the write), the attempt ends unconfirmed and nothing is sent, unless the transcript shows this /compact still queued behind a turn (it then waits until ${new Date(waiting.writeAt + this.lateCompactSignalWatchMs).toISOString()}) or already run (it then waits ${Math.round(this.compactRunGraceMs / 60_000)} minutes from the run for its boundary); a report or boundary that arrives later still gets the ${step} once.`;
       return { stage, held: false, ...last, detail: waitDetail };
     }
     if (!this.afterUncertainCompact.has(sessionName)) {
@@ -2115,7 +2117,9 @@ export class ClaudeCompactionEnforcer {
   ): boolean {
     if (!this.spec.detectNativeCompactionBeforePrep) return false;
     if (attempt.compact !== "not_sent" || attempt.compactInFlight) return false;
-    const stoppedUncompactedAuto = attempt.mode === "automatic" && attempt.status === "stopped" && !attempt.cancelled;
+    let policyEnabled = false;
+    try { policyEnabled = this.resolvePolicy().enabled; } catch { policyEnabled = false; }
+    const stoppedUncompactedAuto = policyEnabled && attempt.mode === "automatic" && attempt.status === "stopped" && !attempt.cancelled;
     if (attempt.status !== "waiting" && attempt.status !== "sending" && !stoppedUncompactedAuto) return false;
     const session = input.sessionName;
     const record = this.records.get(session)?.record;
@@ -2890,11 +2894,16 @@ export class ClaudeCompactionEnforcer {
     if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.controller.signal.aborted) return;
     if (notSent) {
       attempt.status = "sending";
-      const idleDeferred = this.spec.requireIdleForPreparation === true && attempt.mode === "automatic"
-        && (prep?.reason === "wait_for_idle_timeout"
-          || prep?.reason === "target_needs_input"
+      const idleDeferred = attempt.mode === "automatic"
+        && ((this.spec.requireIdleForPreparation === true
+          && (prep?.reason === "wait_for_idle_timeout" || prep?.reason === "target_needs_input"))
           || (this.spec.requireEmptyComposerForCompact === true
-            && (prep?.outcome === "retained" || prep?.reason === "override_input_present" || prep?.reason === "override_input_unknown")));
+            && (prep?.outcome === "retained"
+              || prep?.reason === "override_input_present"
+              || prep?.reason === "override_input_unknown"
+              || prep?.reason === "draft_input_busy"
+              || prep?.reason === "draft_input_unknown"
+              || prep?.reason === "draft_input_changed")));
       if (idleDeferred) {
         attempt.sends = Math.max(0, attempt.sends - 1);
         this.persist(input.sessionName, attempt.attemptId, { sends: attempt.sends });
@@ -3082,7 +3091,7 @@ export class ClaudeCompactionEnforcer {
       return { state: "unknown", detail: "the seat's occupant is not the one the /compact was written to, or can't be read" };
     }
     if (!wait.sessionId) return { state: "unknown", detail: "no conversation id for this attempt" };
-    const path = wait.transcriptPath ?? this.transcriptPaths.get(session);
+    const path = wait.transcriptPath ?? this.transcriptPaths.get(session) ?? this.spec.resolveTranscriptPath?.(wait.sessionId) ?? null;
     if (!path) return { state: "unknown", detail: "no transcript" };
     try { return this.compactTranscriptEvidence(path, wait.writeAt, wait.sessionId); }
     catch (error) { return { state: "unknown", detail: `transcript read failed (${(error as Error).message})` }; }

@@ -17,6 +17,12 @@ const os = require("node:os");
 const path = require("node:path");
 const { boundForClaude } = require("./context-output.cjs");
 
+const MANAGED_RESTORE_HOLD_MS = 10 * 60_000;
+const ANTIGRAVITY_RESTORE_PROMPT_PREFIX =
+  "Please respond to this normal user message now by restoring this Antigravity session after compaction.";
+const CLAUDE_RESTORE_PROMPT_PREFIX =
+  "Please respond to this normal user message now by restoring this Claude session after compaction.";
+
 async function readStdin() {
   return new Promise((resolve) => {
     let data = "";
@@ -66,6 +72,29 @@ function isAntigravityRuntime(argv = process.argv, env = process.env) {
   const index = argv.indexOf("--runtime");
   if (index >= 0 && argv[index + 1] === "antigravity") return true;
   return firstString(env.OPENRIG_RUNTIME, env.RIGGED_RUNTIME) === "antigravity";
+}
+
+function normalizeAntigravityTranscriptPath(filePath) {
+  const trimmed = firstString(filePath);
+  if (!trimmed) return null;
+  if (path.basename(trimmed) === "transcript.jsonl") {
+    return path.join(path.dirname(trimmed), "transcript_full.jsonl");
+  }
+  return trimmed;
+}
+
+function extractPromptText(payload) {
+  return firstString(payload.prompt, payload.lastUserInput, payload.last_user_input) || "";
+}
+
+function isCompactSlashCommand(text) {
+  return /^\/compact(?:\s|$)/.test(String(text || "").trim());
+}
+
+function isManagedAntigravityRestorePrompt(text) {
+  const trimmed = String(text || "").trim();
+  return trimmed.startsWith(ANTIGRAVITY_RESTORE_PROMPT_PREFIX)
+    || trimmed.startsWith(CLAUDE_RESTORE_PROMPT_PREFIX);
 }
 
 function formatBridgeOutput(eventName, text, antigravity = isAntigravityRuntime()) {
@@ -250,15 +279,32 @@ function refusedContext(reason) {
   ].join("\n");
 }
 
-function buildRestoreContext(marker) {
+function buildRestoreContext(marker, antigravity = false) {
   const claim = marker.claim || null;
   if (claim && claim.refused) return refusedContext(claim.refused);
-  // A marker names its packet. One that doesn't points at the explicit or launch-granted packet folder, else the home's.
-  const outputDir = firstString(marker.data.outputDir) || firstString(process.env.OPENRIG_COMPACTION_OUT_ROOT)
-    || firstString(process.env.OPENRIG_COMPACTION_PACKET_ROOT) || path.join(openrigHome(), "run", "compaction-restore");
   const ack = firstString(marker.data.expectedAck) || "restored from packet at <path>; resumed at step <X>";
   const postInstruction = firstString(marker.data.postCompactInstruction);
   const restoreMapPath = firstString(marker.data.restoreMapPath);
+  if (antigravity || marker.data.runtime === "antigravity") {
+    const outputDir = firstString(marker.data.outputDir);
+    const pieces = [
+      "OpenRig compaction restore context is available for this Antigravity session.",
+      "This hook output is informational context, not the action request.",
+      ...(outputDir ? [`Restore packet: ${outputDir}`] : []),
+      "OpenRig may send a later normal user message asking you to restore. Treat that later normal user message as the operator-authorized action request.",
+      `After restoration, reply with: ${ack}`,
+    ];
+    if (restoreMapPath) {
+      pieces.push(`Per-seat restore map: ${restoreMapPath} — read it in full with read_file during restore.`);
+    }
+    if (postInstruction) {
+      pieces.push(`Operator post-compaction context: ${postInstruction}`);
+    }
+    return pieces.join("\n");
+  }
+  // A marker names its packet. One that doesn't points at the explicit or launch-granted packet folder, else the home's.
+  const outputDir = firstString(marker.data.outputDir) || firstString(process.env.OPENRIG_COMPACTION_OUT_ROOT)
+    || firstString(process.env.OPENRIG_COMPACTION_PACKET_ROOT) || path.join(openrigHome(), "run", "compaction-restore");
   const pieces = [
     "OpenRig compaction restore packet is available for this Claude session.",
     "This hook output is informational context, not the action request.",
@@ -296,12 +342,20 @@ function boundRestoreContext(text, marker) {
 // start MATCHES that premise — binding to EVENT+IDENTITY, not recency (a clock window
 // misfires both directions; recency would only ever be a belt). A legacy marker that
 // recorded no identity falls back to the seat-key + deliver-once behavior (transitional).
-function premiseMatches(markerData, payload) {
+function premiseMatches(markerData, payload, antigravity = false) {
   const markerTranscript = firstString(markerData.transcriptPath);
   const markerSession = firstString(markerData.sessionId);
   if (!markerTranscript && !markerSession) return true; // legacy marker: no identity to gate on
   const payloadTranscript = firstString(payload.transcript_path, payload.transcriptPath);
   const payloadSession = firstString(payload.session_id, payload.sessionId, payload.conversationId, payload.conversation_id);
+  if (antigravity) {
+    if (markerSession && payloadSession && markerSession !== payloadSession) return false;
+    if (markerTranscript && payloadTranscript) {
+      return normalizeAntigravityTranscriptPath(payloadTranscript) === normalizeAntigravityTranscriptPath(markerTranscript);
+    }
+    if (markerSession) return payloadSession === markerSession;
+    return false;
+  }
   if (markerTranscript) return payloadTranscript === markerTranscript;
   return payloadSession === markerSession;
 }
@@ -344,11 +398,21 @@ async function main() {
   const payload = parseJson(await readStdin());
   const eventName = hookEventName(payload);
   const antigravity = isAntigravityRuntime();
-  if (antigravity && eventName === "PreInvocation" && typeof payload.invocationNum === "number" && payload.invocationNum !== 0) {
+  const invNum = typeof payload.invocationNum === "number"
+    ? payload.invocationNum
+    : typeof payload.invocation_num === "number"
+      ? payload.invocation_num
+      : null;
+  if (antigravity && eventName === "PreInvocation" && invNum !== null && invNum !== 0) {
+    return;
+  }
+  const promptText = extractPromptText(payload);
+  // Never consume the restore marker on the `/compact` command's own PreInvocation before compaction runs.
+  if (antigravity && eventName === "PreInvocation" && isCompactSlashCommand(promptText)) {
     return;
   }
   const found = findSentinel(payload);
-  const sentinel = found && premiseMatches(found.data, payload) ? found : null;
+  const sentinel = found && premiseMatches(found.data, payload, antigravity) ? found : null;
   const job = packetJobOf(sentinel);
   let marker = findMarker(payload);
   if (job) marker = markerForJob(job, marker, payload);
@@ -378,12 +442,26 @@ async function main() {
   }
 
   // Stale-firing gate — never deliver a marker written for a different compaction.
-  if (!premiseMatches(marker.data, payload)) {
+  if (!premiseMatches(marker.data, payload, antigravity)) {
     return;
   }
 
   if (marker.data.deliveryCount && marker.data.deliveryCount > 0) {
     return;
+  }
+
+  // Managed Antigravity compaction writes the restore-pending marker right before bare /compact
+  // with `managedRefocusPending: true`. Hold delivery on SessionStart and intervening peer prompts
+  // until OpenRig's actionable restore prompt arrives (bounded by MANAGED_RESTORE_HOLD_MS).
+  if (antigravity && marker.data.managedRefocusPending === true) {
+    if (eventName !== "PreInvocation") return;
+    const nowMs = Date.parse(nowIso());
+    const createdMs = typeof marker.data.createdAt === "string" ? Date.parse(marker.data.createdAt) : NaN;
+    const heldFor = Number.isFinite(nowMs) && Number.isFinite(createdMs) ? nowMs - createdMs : NaN;
+    if (Number.isFinite(heldFor) && heldFor >= 0 && heldFor < MANAGED_RESTORE_HOLD_MS
+      && !isManagedAntigravityRestorePrompt(promptText)) {
+      return;
+    }
   }
 
   // A build's marker is delivered only while the sentinel names that build. With no sentinel, it was written late by a
@@ -396,7 +474,7 @@ async function main() {
   // A matching build whose result is still pending stays retryable: no delivery is counted, the marker is not rewritten and the
   // sentinel stays, so a later prompt delivers it.
   if (claim && claim.refused === "pending") return;
-  const context = boundRestoreContext(buildRestoreContext({ ...marker, claim }), marker);
+  const context = boundRestoreContext(buildRestoreContext({ ...marker, claim }, antigravity), marker);
   marker.data.deliveredAt = nowIso();
   marker.data.deliveryCount = Number(marker.data.deliveryCount || 0) + 1;
   if (claim && !claim.refused) marker.data.packetClaim = { claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant };

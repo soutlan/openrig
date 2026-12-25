@@ -31,6 +31,17 @@ import {
   type CodexCompactionPolicy,
 } from "../codex-compaction-settings.js";
 export type { CodexCompactionPolicy };
+import {
+  ANTIGRAVITY_COMPACTION_ENV_MAP,
+  ANTIGRAVITY_COMPACTION_KEY_TO_PATH,
+  ANTIGRAVITY_COMPACTION_SETTINGS_KEYS,
+  getAntigravityCompactionDefaultValue,
+  validateAntigravityCompactionLiveConversationMaxDelayMinutes,
+  validateAntigravityCompactionPreparationRoot,
+  validateAntigravityCompactionThresholdPercent,
+  type AntigravityCompactionPolicy,
+} from "../antigravity-compaction-settings.js";
+export type { AntigravityCompactionPolicy };
 import { isIP } from "node:net";
 
 const DEFAULT_CONFIG_PATH = path.join(
@@ -212,6 +223,7 @@ export const SETTINGS_VALID_KEYS = [
   // writing to the seat, counted from when it first became due.
   "policies.claude_compaction.live_conversation_max_delay_minutes",
   ...CODEX_COMPACTION_SETTINGS_KEYS,
+  ...ANTIGRAVITY_COMPACTION_SETTINGS_KEYS,
   "policies.idle_gate_qitem.scan_interval_seconds",
   "policies.idle_gate_qitem.active_wake_interval_seconds",
   // B6 founder ruling — idle-gate auto-registration is NOT default-on. "off"
@@ -395,6 +407,7 @@ const ENV_MAP: Record<SettingsValidKey, { primary: string; legacy?: string }> = 
   "policies.claude_compaction.post_restore_audit_instruction": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION" },
   "policies.claude_compaction.live_conversation_max_delay_minutes": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES" },
   ...CODEX_COMPACTION_ENV_MAP,
+  ...ANTIGRAVITY_COMPACTION_ENV_MAP,
   "policies.idle_gate_qitem.scan_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.auto_register": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_AUTO_REGISTER" },
@@ -529,6 +542,7 @@ const KEY_TO_PATH: Record<SettingsValidKey, string[]> = {
   "policies.claude_compaction.post_restore_audit_instruction": ["policies", "claudeCompaction", "postRestoreAuditInstruction"],
   "policies.claude_compaction.live_conversation_max_delay_minutes": ["policies", "claudeCompaction", "liveConversationMaxDelayMinutes"],
   ...CODEX_COMPACTION_KEY_TO_PATH,
+  ...ANTIGRAVITY_COMPACTION_KEY_TO_PATH,
   "policies.idle_gate_qitem.scan_interval_seconds": ["policies", "idleGateQitem", "scanIntervalSeconds"],
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
   "policies.idle_gate_qitem.auto_register": ["policies", "idleGateQitem", "autoRegister"],
@@ -945,6 +959,16 @@ function getDefaultValue(key: SettingsValidKey, workspaceRoot: string): string |
     case "policies.codex_compaction.post_restore_audit_instruction":
     case "policies.codex_compaction.live_conversation_max_delay_minutes":
       return getCodexCompactionDefaultValue(key);
+    case "policies.antigravity_compaction.preparation_root":
+    case "policies.antigravity_compaction.enabled":
+    case "policies.antigravity_compaction.threshold_percent":
+    case "policies.antigravity_compaction.pre_compact_instruction":
+    case "policies.antigravity_compaction.compact_instruction":
+    case "policies.antigravity_compaction.message_inline":
+    case "policies.antigravity_compaction.message_file_path":
+    case "policies.antigravity_compaction.post_restore_audit_instruction":
+    case "policies.antigravity_compaction.live_conversation_max_delay_minutes":
+      return getAntigravityCompactionDefaultValue(key);
     case "policies.idle_gate_qitem.scan_interval_seconds": return 60;
     case "policies.idle_gate_qitem.active_wake_interval_seconds": return 900;
     // B6 — NOT default-on by founder ruling; "all" is the explicit fleet opt-in.
@@ -1262,6 +1286,9 @@ const KEY_CONSTRAINTS: Partial<Record<SettingsValidKey, KeyConstraint>> = {
   "policies.codex_compaction.preparation_root": described({ format: "absolute-path-or-empty" }, validateCodexCompactionPreparationRoot),
   "policies.codex_compaction.threshold_percent": validateCodexCompactionThresholdPercent,
   "policies.codex_compaction.live_conversation_max_delay_minutes": validateCodexCompactionLiveConversationMaxDelayMinutes,
+  "policies.antigravity_compaction.preparation_root": described({ format: "absolute-path-or-empty" }, validateAntigravityCompactionPreparationRoot),
+  "policies.antigravity_compaction.threshold_percent": validateAntigravityCompactionThresholdPercent,
+  "policies.antigravity_compaction.live_conversation_max_delay_minutes": validateAntigravityCompactionLiveConversationMaxDelayMinutes,
   "snapshots.periodic.interval_seconds": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim())) {
       throw new Error(
@@ -1668,6 +1695,23 @@ export class SettingsStore {
       messageFilePath: this.resolveOne("policies.codex_compaction.message_file_path", fc, wr).value as string,
       postRestoreAuditInstruction: this.resolveOne("policies.codex_compaction.post_restore_audit_instruction", fc, wr).value as string,
       liveConversationMaxDelayMinutes: this.resolveOne("policies.codex_compaction.live_conversation_max_delay_minutes", fc, wr).value as number,
+    };
+  }
+
+  /** Read the independent Antigravity auto-compaction policy as a typed snapshot. */
+  resolveAntigravityCompactionPolicy(): AntigravityCompactionPolicy {
+    const fc = this.readConfigFile();
+    const wr = this.resolveWorkspaceRootRaw(fc);
+    return {
+      preparationRoot: this.resolveOne("policies.antigravity_compaction.preparation_root", fc, wr).value as string,
+      enabled: this.resolveOne("policies.antigravity_compaction.enabled", fc, wr).value as boolean,
+      thresholdPercent: this.resolveOne("policies.antigravity_compaction.threshold_percent", fc, wr).value as number,
+      preCompactInstruction: this.resolveOne("policies.antigravity_compaction.pre_compact_instruction", fc, wr).value as string,
+      compactInstruction: this.resolveOne("policies.antigravity_compaction.compact_instruction", fc, wr).value as string,
+      messageInline: this.resolveOne("policies.antigravity_compaction.message_inline", fc, wr).value as string,
+      messageFilePath: this.resolveOne("policies.antigravity_compaction.message_file_path", fc, wr).value as string,
+      postRestoreAuditInstruction: this.resolveOne("policies.antigravity_compaction.post_restore_audit_instruction", fc, wr).value as string,
+      liveConversationMaxDelayMinutes: this.resolveOne("policies.antigravity_compaction.live_conversation_max_delay_minutes", fc, wr).value as number,
     };
   }
 

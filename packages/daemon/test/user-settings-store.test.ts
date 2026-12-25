@@ -71,6 +71,15 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CODEX_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CODEX_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
     "OPENRIG_POLICIES_CODEX_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_PREPARATION_ROOT",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_ENABLED",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_THRESHOLD_PERCENT",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_PRE_COMPACT_INSTRUCTION",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_COMPACT_INSTRUCTION",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_MESSAGE_INLINE",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_MESSAGE_FILE_PATH",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
     "RIGGED_PORT", "RIGGED_HOST", "RIGGED_DB",
@@ -249,6 +258,16 @@ describe("SettingsStore (User Settings v0)", () => {
       "policies.codex_compaction.message_file_path",
       "policies.codex_compaction.post_restore_audit_instruction",
       "policies.codex_compaction.live_conversation_max_delay_minutes",
+      // Independent Antigravity auto-compaction policy (ticket 014).
+      "policies.antigravity_compaction.preparation_root",
+      "policies.antigravity_compaction.enabled",
+      "policies.antigravity_compaction.threshold_percent",
+      "policies.antigravity_compaction.pre_compact_instruction",
+      "policies.antigravity_compaction.compact_instruction",
+      "policies.antigravity_compaction.message_inline",
+      "policies.antigravity_compaction.message_file_path",
+      "policies.antigravity_compaction.post_restore_audit_instruction",
+      "policies.antigravity_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable daemon auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",
       "policies.idle_gate_qitem.active_wake_interval_seconds",
@@ -1234,5 +1253,99 @@ describe("compaction live-conversation delay", () => {
     store.set(key, "15");
     expect(() => store.set(key, value)).toThrow();
     expect(store.resolveClaudeCompactionPolicy().liveConversationMaxDelayMinutes).toBe(15);
+  });
+});
+
+describe("Antigravity auto-compaction policy settings (ticket 014)", () => {
+  let tmpDir: string;
+  let configPath: string;
+  let restoreEnv: () => void;
+
+  beforeEach(() => {
+    restoreEnv = clearEnv();
+    tmpDir = mkdtempSync(join(tmpdir(), "antigravity-compaction-settings-"));
+    configPath = join(tmpDir, "config.json");
+  });
+  afterEach(() => {
+    restoreEnv();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("defaults off at 80% threshold and resolves independently of Claude and Codex policies", () => {
+    const store = new SettingsStore(configPath);
+    const agyDefault = store.resolveAntigravityCompactionPolicy();
+    expect(agyDefault).toMatchObject({
+      preparationRoot: "",
+      enabled: false,
+      thresholdPercent: 80,
+      compactInstruction: "",
+      liveConversationMaxDelayMinutes: 0,
+    });
+
+    store.set("policies.claude_compaction.enabled", "true");
+    store.set("policies.claude_compaction.threshold_percent", "65");
+    store.set("policies.codex_compaction.enabled", "true");
+    store.set("policies.codex_compaction.threshold_percent", "90");
+
+    expect(store.resolveAntigravityCompactionPolicy()).toMatchObject({
+      enabled: false,
+      thresholdPercent: 80,
+    });
+
+    const prepRoot = join(tmpDir, "agy-maps");
+    store.set("policies.antigravity_compaction.preparation_root", prepRoot);
+    store.set("policies.antigravity_compaction.enabled", "true");
+    store.set("policies.antigravity_compaction.threshold_percent", "72");
+    store.set("policies.antigravity_compaction.pre_compact_instruction", "write agy map");
+    store.set("policies.antigravity_compaction.compact_instruction", "preserve agy decisions");
+    store.set("policies.antigravity_compaction.message_inline", "restore agy state");
+    store.set("policies.antigravity_compaction.message_file_path", join(tmpDir, "extra.md"));
+    store.set("policies.antigravity_compaction.post_restore_audit_instruction", "audit agy reads");
+    store.set("policies.antigravity_compaction.live_conversation_max_delay_minutes", "12");
+
+    const raw = JSON.parse(readFileSync(configPath, "utf-8"));
+    expect(raw.policies.antigravityCompaction).toEqual({
+      preparationRoot: prepRoot,
+      enabled: true,
+      thresholdPercent: 72,
+      preCompactInstruction: "write agy map",
+      compactInstruction: "preserve agy decisions",
+      messageInline: "restore agy state",
+      messageFilePath: join(tmpDir, "extra.md"),
+      postRestoreAuditInstruction: "audit agy reads",
+      liveConversationMaxDelayMinutes: 12,
+    });
+
+    expect(store.resolveAntigravityCompactionPolicy()).toMatchObject({
+      preparationRoot: prepRoot,
+      enabled: true,
+      thresholdPercent: 72,
+      preCompactInstruction: "write agy map",
+      compactInstruction: "preserve agy decisions",
+      messageInline: "restore agy state",
+      messageFilePath: join(tmpDir, "extra.md"),
+      postRestoreAuditInstruction: "audit agy reads",
+      liveConversationMaxDelayMinutes: 12,
+    });
+
+    process.env.OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_THRESHOLD_PERCENT = "77";
+    process.env.OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_ENABLED = "false";
+    expect(store.resolveOne("policies.antigravity_compaction.threshold_percent")).toMatchObject({ value: 77, source: "env" });
+    expect(store.resolveOne("policies.antigravity_compaction.enabled")).toMatchObject({ value: false, source: "env" });
+    expect(store.resolveClaudeCompactionPolicy().thresholdPercent).toBe(65);
+    expect(store.resolveCodexCompactionPolicy().thresholdPercent).toBe(90);
+  });
+
+  it("validates threshold_percent, preparation_root, and live_conversation_max_delay_minutes", () => {
+    const store = new SettingsStore(configPath);
+    for (const bad of ["0", "101", "80.5", "80abc"]) {
+      expect(() => store.set("policies.antigravity_compaction.threshold_percent", bad)).toThrow();
+    }
+    for (const bad of ["relative/path", "~/maps"]) {
+      expect(() => store.set("policies.antigravity_compaction.preparation_root", bad)).toThrow(/absolute path/);
+    }
+    for (const bad of ["-1", "61", "1.5", "abc"]) {
+      expect(() => store.set("policies.antigravity_compaction.live_conversation_max_delay_minutes", bad)).toThrow();
+    }
   });
 });

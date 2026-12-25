@@ -39,6 +39,7 @@ const PATHS = new Set(["db.path", "transcripts.path", "workspace.root", "workspa
   "workspace.steering_path", "workspace.specs_root", "workspace.projects_root", "workspace.catalog_path",
   "topology.root", "context.root", "skills.root", "policies.claude_compaction.message_file_path", "policies.claude_compaction.preparation_root",
   "policies.codex_compaction.message_file_path", "policies.codex_compaction.preparation_root",
+  "policies.antigravity_compaction.message_file_path", "policies.antigravity_compaction.preparation_root",
   "files.studio_socket"]);
 const IDENTITIES = new Set(["daemon.host", "host.name", "host.selected", "context.system_world",
   "ui.timezone", "agents.advisor_session", "agents.operator_session", "workspace.operator_seat_name",
@@ -48,7 +49,10 @@ const INSTRUCTIONS = new Set(["policies.claude_compaction.pre_compact_instructio
   "policies.claude_compaction.post_restore_audit_instruction",
   "policies.codex_compaction.pre_compact_instruction",
   "policies.codex_compaction.compact_instruction", "policies.codex_compaction.message_inline",
-  "policies.codex_compaction.post_restore_audit_instruction"]);
+  "policies.codex_compaction.post_restore_audit_instruction",
+  "policies.antigravity_compaction.pre_compact_instruction",
+  "policies.antigravity_compaction.compact_instruction", "policies.antigravity_compaction.message_inline",
+  "policies.antigravity_compaction.post_restore_audit_instruction"]);
 function kindFor(key: string): Kind {
   if (PATHS.has(key)) return "path";
   if (IDENTITIES.has(key)) return "identity";
@@ -118,7 +122,7 @@ function application(key: string): string {
   if (key.startsWith("snapshots.periodic.")) return "Selected when the snapshot scheduler starts; running scheduler unverified.";
   if (key === "retention.enabled") return "Selected at daemon startup; running sweeper unverified.";
   if (key.startsWith("retention.")) return "Read on the retention sweep; last applied value unverified.";
-  if (key.startsWith("policies.claude_compaction.") || key.startsWith("policies.codex_compaction.")) return "Read by the compaction policy consumer; running action unverified.";
+  if (key.startsWith("policies.claude_compaction.") || key.startsWith("policies.codex_compaction.") || key.startsWith("policies.antigravity_compaction.")) return "Read by the compaction policy consumer; running action unverified.";
   if (key === "terminal.status_bar" || key.startsWith("runtime.")) return "Future launch behavior; existing sessions not verified.";
   if (key === "terminal.history_limit") return "Written into ~/.tmux.conf by rig setup; a running tmux server keeps its old limit until it restarts or sources the file.";
   return "Resolved configuration; running application unverified.";

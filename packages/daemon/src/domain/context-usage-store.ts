@@ -430,7 +430,10 @@ export class ContextUsageStore {
    * Returns the input object when accepted, a fallback object when rejected; only accepted observations belong in history. */
   persist(nodeId: string, usage: ContextUsage): ContextUsage {
     // Historical compaction readings keep their own generation pairing, even for a retired writer.
-    settleClaudeCompactionAfter(this.db, nodeId, usage);
+    // Skip Antigravity samples so Antigravity never writes or mutates 205_compaction_readings.
+    if (usage.source !== "antigravity_statusline_json") {
+      settleClaudeCompactionAfter(this.db, nodeId, usage);
+    }
     if (usage.availability === "known" || usage.sessionId || usage.occupantGeneration) {
       const reason = this.ownershipReason(nodeId, usage);
       if (reason) {

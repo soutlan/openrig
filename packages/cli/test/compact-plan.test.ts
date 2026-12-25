@@ -14,6 +14,8 @@ const MISSING_CONFIG_PATH = join(tmpdir(), "openrig-compact-plan-missing-config.
 const COMPACTION_ENV_KEYS = [
   "OPENRIG_POLICIES_CLAUDE_COMPACTION_ENABLED",
   "OPENRIG_POLICIES_CLAUDE_COMPACTION_THRESHOLD_PERCENT",
+  "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_ENABLED",
+  "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_THRESHOLD_PERCENT",
 ] as const;
 
 interface TestNode {
@@ -745,6 +747,125 @@ describe("rig compact-plan", () => {
         logs = [];
         await compactPlanCommand(deps).parseAsync(["node", "rig"]);
         expect(logs.join("\n")).not.toContain("Threshold room");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe("Antigravity compaction policy and dynamic ceiling room (ticket 014)", () => {
+    const agy = (
+      session: string,
+      input: number,
+      compactionPct: number,
+      extra: Partial<NonNullable<TestNode["contextUsage"]>> = {},
+      seat: Partial<TestNode> = {},
+    ) => node({
+      logicalId: session.split("@")[0]!.replace("-", "."),
+      canonicalSessionName: session,
+      runtime: "antigravity",
+      ...seat,
+      contextUsage: {
+        usedPercentage: Math.round((input / 1_000_000) * 1000) / 10,
+        remainingPercentage: Math.round(((1_000_000 - input) / 1_000_000) * 1000) / 10,
+        contextWindowSize: 1_000_000,
+        source: "antigravity_statusline_json",
+        availability: "known",
+        sampledAt: freshSample(),
+        fresh: true,
+        compactionUsedPercentage: compactionPct,
+        totalInputTokens: input,
+        sessionId: `${session}-uuid`,
+        ...extra,
+      },
+    });
+
+    it("estimates AGY compaction ceiling dynamically without Claude's 33k buffer and reports independent policy", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "openrig-compact-plan-agy-"));
+      try {
+        const configPath = join(dir, "config.json");
+        writeFileSync(configPath, JSON.stringify({
+          policies: {
+            claudeCompaction: { enabled: false, thresholdPercent: 70 },
+            antigravityCompaction: { enabled: true, thresholdPercent: 80 },
+          },
+        }));
+        const { deps } = makeDeps({
+          configPath,
+          nodesByRig: {
+            "rig-0": [
+              // 512K ceiling: 256K / 0.50 = 512,000; 80% threshold = 409,600; margin = 102,400 (NO 33k buffer!)
+              agy("agy-512k@test-rig", 256_000, 50, {}, { resumeType: "antigravity_id", resumeToken: "agy-512k@test-rig-uuid" }),
+              // 128K ceiling: 64K / 0.50 = 128,000; 80% threshold = 102,400; margin = 25,600 (< 40K -> may_be_too_small)
+              agy("agy-tight@test-rig", 64_000, 50),
+              // Mismatched conversation id -> unknown
+              agy("agy-mismatch@test-rig", 256_000, 50, {}, { resumeType: "antigravity_id", resumeToken: "other-uuid" }),
+            ],
+          },
+        });
+
+        await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+        const json = JSON.parse(logs.join(""));
+
+        // Claude policy stays independent.
+        expect(json.policy.automaticCompactionEnabled).toBe(false);
+        expect(json.policy.automaticCompactionThresholdPercent).toBe(70);
+
+        // Antigravity section has its own independent policy and dynamic ceiling estimates.
+        expect(json.antigravity.seatCount).toBe(3);
+        expect(json.antigravity.policy).toEqual({
+          automaticCompactionEnabled: true,
+          automaticCompactionThresholdPercent: 80,
+          automaticCompactionUnavailableReason: null,
+          automaticCompactionThresholdSource: "file",
+          thresholdRoomAssumptions: {
+            preparationAllowanceTokens: 40_000,
+            minimumFigureForCeilingEstimate: 1,
+          },
+        });
+        expect(json.antigravity.policy.thresholdRoomAssumptions).not.toHaveProperty("claudeBufferTokens");
+
+        const room512 = json.antigravity.thresholdRoom.find((r: { session: string }) => r.session === "agy-512k@test-rig");
+        expect(room512).toMatchObject({
+          basis: "antigravity_compaction_figure",
+          basisPercentage: 50,
+          observedInputTokens: 256_000,
+          contextWindowSize: 1_000_000,
+          estimatedCompactionCeilingTokens: 512_000,
+          estimatedThresholdTokens: 409_600,
+          estimatedMarginTokens: 102_400,
+          room: "estimated",
+          unknownReason: null,
+          sample: { conversationBinding: "verified", freshness: "fresh" },
+        });
+
+        const roomTight = json.antigravity.thresholdRoom.find((r: { session: string }) => r.session === "agy-tight@test-rig");
+        expect(roomTight).toMatchObject({
+          estimatedCompactionCeilingTokens: 128_000,
+          estimatedThresholdTokens: 102_400,
+          estimatedMarginTokens: 25_600,
+          room: "may_be_too_small",
+          sample: { conversationBinding: "unverified" },
+        });
+
+        const roomMismatch = json.antigravity.thresholdRoom.find((r: { session: string }) => r.session === "agy-mismatch@test-rig");
+        expect(roomMismatch).toMatchObject({
+          room: "unknown",
+          estimatedMarginTokens: null,
+          sample: { conversationBinding: "mismatched" },
+        });
+
+        // Antigravity seats are skipped from the Claude triage candidate list with a dedicated reason.
+        expect(json.skipped.find((s: { session: string }) => s.session === "agy-512k@test-rig")?.reason).toBe("antigravity_planned_separately");
+
+        // Human output includes independent Antigravity section and omits Claude's 33k buffer.
+        logs = [];
+        await compactPlanCommand(deps).parseAsync(["node", "rig"]);
+        const output = logs.join("\n");
+        expect(output).toContain("Antigravity automatic compaction: on, at 80% (policies.antigravity_compaction.threshold_percent).");
+        expect(output).toContain("Antigravity threshold room at 80% (set in the config file): estimated for 2 of 3 Antigravity seats");
+        expect(output).toContain("agy-tight@test-rig: about 25,600 tokens between the threshold (102,400 of an estimated 128,000-token Antigravity compaction ceiling)");
+        expect(output).toContain("no Claude buffer constant is applied");
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

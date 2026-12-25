@@ -20,22 +20,22 @@ export interface CompactDeps {
  */
 export function compactCommand(depsOverride?: CompactDeps): Command {
   const cmd = new Command("compact")
-    .description("Manually trigger one seat's compaction: the Claude guided lifecycle, Codex preparation/compaction, or Pi's native compact RPC")
-    .argument("<session>", "Target Claude, Codex, or Pi session name (e.g. dev-impl@my-rig)")
+    .description("Manually trigger one seat's compaction: the Claude guided lifecycle, Antigravity/Codex preparation/compaction, or Pi's native compact RPC")
+    .argument("<session>", "Target Claude, Antigravity, Codex, or Pi session name (e.g. dev-impl@my-rig)")
     .option("--json", "JSON output for agents")
-    .option("--skip-map", "Claude/Codex: skip the preparation recap/map prerequisite once; ignored for Pi")
-    .option("--cancel", "Claude/Codex: disarm managed preparation or pending restore/audit; cannot undo a submitted /compact")
-    .option("--rearm", "Claude/Codex: clear automatic threshold deduplication without sending input")
-    .option("--state", "Show the current state without triggering (Claude/Codex preparation/recap/deadline; Pi runner-sidecar state)")
+    .option("--skip-map", "Claude/Antigravity/Codex: skip the preparation recap/map prerequisite once; ignored for Pi")
+    .option("--cancel", "Claude/Antigravity/Codex: disarm managed preparation or pending restore/audit; cannot undo a submitted /compact")
+    .option("--rearm", "Claude/Antigravity/Codex: clear automatic threshold deduplication without sending input")
+    .option("--state", "Show the current state without triggering (Claude/Antigravity/Codex preparation/recap/deadline; Pi runner-sidecar state)")
     .addHelpText("after", `
 Examples:
   rig compact dev-impl@my-rig          Trigger one seat's compaction now
   rig compact dev-impl@my-rig --json   JSON output for agents
   rig compact dev-impl@my-rig --state  Show the current compaction state
 
-Triggers compaction on demand for ONE Claude or Pi seat, independent of the
+Triggers compaction on demand for ONE Claude, Antigravity, Codex, or Pi seat, independent of the
 automatic threshold. It is NOT the read-only 'rig compact-plan' triage
-(Claude-only: its threshold planning assumes the Claude compaction policy).
+(whose triage list is Claude-only, with an independent Antigravity ceiling/policy section).
 Runtime behavior differs:
 
 Claude seats run the SAME guided lifecycle the auto-compaction policy runs
@@ -102,7 +102,12 @@ OpenRig sends no restore or audit prompts for Pi. --skip-map is ignored for Pi;
 already_in_progress, unsupported, terminal_policy_refused,
 terminal_policy_unavailable, held and the transport's own reasons.
 
-Runtimes other than Claude, Codex, and Pi are rejected as runtime_filter. The unsupported
+Antigravity seats run the guided lifecycle against policies.antigravity_compaction.*
+(prep map → atomic map publish + daemon-written restore-pending marker → bare /compact →
+CHECKPOINT confirmation in transcript_full.jsonl / conversations/<id>.db paired with
+Stop(TERMINAL_CUSTOM_HOOK) → idle-gated restore → post-restore audit).
+
+Runtimes other than Claude, Antigravity, Codex, and Pi are rejected as runtime_filter. The unsupported
 detection matches the error text of omo 5.1.48 (engine senpi 2026.10.25-2), the
 fork this was checked against; general Pi support is not claimed. On such a
 build, the first trigger may return submitted_unconfirmed before the RPC error

@@ -15,8 +15,8 @@ import type { CompactTranscriptEvidence } from "./compact-transcript-evidence.js
  * - Conversation-bound: verifies `session_meta` at the start of the rollout matches `sessionId`
  *   (`payload.id` or `payload.session_id`). A rollout belonging to a different thread or lacking
  *   verifiable `session_meta` returns `unknown`, never a false confirmation.
- * - Bounded I/O: reads at most `HEAD_BYTES` (64 KiB) for `session_meta` and `maxBytes` (default
- *   8 MiB) from the tail of the rollout.
+ * - Bounded I/O: reads at most `SESSION_META_MAX_HEAD_BYTES` (1 MiB, in growing chunks starting at
+ *   64 KiB) for `session_meta` and `maxBytes` (default 8 MiB) from the tail of the rollout.
  * - Reach-back check: returns `not_run` only when the readable slice reaches back to or before
  *   `sinceMs`; otherwise returns `unknown`.
  */

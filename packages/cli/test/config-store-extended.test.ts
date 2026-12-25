@@ -86,6 +86,15 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CODEX_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CODEX_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
     "OPENRIG_POLICIES_CODEX_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_PREPARATION_ROOT",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_ENABLED",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_THRESHOLD_PERCENT",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_PRE_COMPACT_INSTRUCTION",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_COMPACT_INSTRUCTION",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_MESSAGE_INLINE",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_MESSAGE_FILE_PATH",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS",
     "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS",
     "RIGGED_PORT", "RIGGED_HOST", "RIGGED_DB",
@@ -214,6 +223,16 @@ describe("ConfigStore — extended namespaces (User Settings v0)", () => {
       "policies.codex_compaction.message_file_path",
       "policies.codex_compaction.post_restore_audit_instruction",
       "policies.codex_compaction.live_conversation_max_delay_minutes",
+      // Independent Antigravity auto-compaction policy.
+      "policies.antigravity_compaction.preparation_root",
+      "policies.antigravity_compaction.enabled",
+      "policies.antigravity_compaction.threshold_percent",
+      "policies.antigravity_compaction.pre_compact_instruction",
+      "policies.antigravity_compaction.compact_instruction",
+      "policies.antigravity_compaction.message_inline",
+      "policies.antigravity_compaction.message_file_path",
+      "policies.antigravity_compaction.post_restore_audit_instruction",
+      "policies.antigravity_compaction.live_conversation_max_delay_minutes",
       // OPR.0.5.1 51-06 W2c — tunable watchdog auto-registration cadence.
       "policies.idle_gate_qitem.scan_interval_seconds",
       "policies.idle_gate_qitem.active_wake_interval_seconds",
@@ -1612,5 +1631,50 @@ describe("daemon.allowed_hosts / daemon.allowed_origins (the browser boundary's 
       if (prev.origins === undefined) delete process.env.OPENRIG_ALLOWED_ORIGINS; else process.env.OPENRIG_ALLOWED_ORIGINS = prev.origins;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("policies.antigravity_compaction.* (CLI ConfigStore lockstep)", () => {
+  let tmpDir: string;
+  let configPath: string;
+  let restoreEnv: () => void;
+
+  beforeEach(() => {
+    restoreEnv = clearEnv();
+    tmpDir = mkdtempSync(join(tmpdir(), "cli-agy-compaction-"));
+    configPath = join(tmpDir, "config.json");
+    process.env["OPENRIG_HOME"] = HOISTED_HOME;
+  });
+  afterEach(() => {
+    restoreEnv();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it("defaults off at 80%, persists under policies.antigravityCompaction, and overrides independently via env", () => {
+    const store = new ConfigStore(configPath);
+    expect(store.resolve().policies.antigravityCompaction).toMatchObject({
+      preparationRoot: "",
+      enabled: false,
+      thresholdPercent: 80,
+      compactInstruction: "",
+      liveConversationMaxDelayMinutes: 0,
+    });
+
+    store.set("policies.antigravity_compaction.enabled", "true");
+    store.set("policies.antigravity_compaction.threshold_percent", "74");
+    store.set("policies.antigravity_compaction.live_conversation_max_delay_minutes", "15");
+    expect(store.resolve().policies.antigravityCompaction).toMatchObject({
+      enabled: true,
+      thresholdPercent: 74,
+      liveConversationMaxDelayMinutes: 15,
+    });
+    expect(store.resolve().policies.claudeCompaction.enabled).toBe(false);
+    expect(store.resolve().policies.codexCompaction.enabled).toBe(false);
+
+    process.env.OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_THRESHOLD_PERCENT = "78";
+    expect(store.resolveWithSource("policies.antigravity_compaction.threshold_percent")).toMatchObject({
+      value: 78,
+      source: "env",
+    });
   });
 });

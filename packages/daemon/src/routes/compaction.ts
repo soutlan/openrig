@@ -235,9 +235,11 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     // #5053: pick the seat's record up first, as a state read does, so a cancel right after a restart ends the late-report
     // watch that record keeps instead of leaving it for the next poll to bring back.
     if (seat) enforcer.recoverSeat({ sessionName: session, cwd: seat.node.cwd, runtime: seat.node.runtime });
-    const preparation = enforcer.cancelPreparation(session);
+    const targetEnforcer = (seat?.node.runtime && "forRuntime" in enforcer && typeof enforcer.forRuntime === "function"
+      ? enforcer.forRuntime(seat.node.runtime) : undefined) ?? enforcer;
+    const preparation = targetEnforcer.cancelPreparation(session);
     // The cancel stops managed work in this daemon at once; whether a restart keeps it stopped depends on its record being saved.
-    const cancellationSaved = !enforcer.hasUnsavedRecord(session);
+    const cancellationSaved = !targetEnforcer.hasUnsavedRecord(session);
     return c.json({ ok: true, session: body.session, preparation, cancellationSaved,
       ...(preparation ? { compact: compactResultText(preparation.compact, seat?.node.runtime) } : {}),
       guidance: `Managed preparation and pending restore/audit are disarmed. Cancellation sent no input. It cannot undo a submitted /compact or confirm whether it ran. ${cancellationSaved
@@ -262,7 +264,9 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
       ? enforcer.supportsRuntime(seat.node.runtime) : seat.node.runtime === "claude-code";
     if (!supportsRuntime) return c.json({ ok: false, reason: "runtime_filter" }, 422);
     enforcer.recoverSeat({ sessionName: session, cwd: seat.node.cwd, runtime: seat.node.runtime });
-    if (!enforcer.rearmAutomaticThreshold(session)) return c.json({ ok: false, reason: "already_in_progress" }, 409);
+    const targetEnforcer = (seat.node.runtime && "forRuntime" in enforcer && typeof enforcer.forRuntime === "function"
+      ? enforcer.forRuntime(seat.node.runtime) : undefined) ?? enforcer;
+    if (!targetEnforcer.rearmAutomaticThreshold(session)) return c.json({ ok: false, reason: "already_in_progress" }, 409);
     return c.json({ ok: true, session, guidance: "Threshold deduplication cleared. Other policy, cooldown and idle gates still apply; no input was sent." });
   });
 
@@ -356,7 +360,7 @@ function manualOutcomeMessage(sessionName: string, outcome: Extract<ManualCompac
 /** The /compact command's result in words. `preparation.delivery` is the preparation prompt's delivery;
  *  this is the command's, and it never claims that compaction ran. */
 export function compactResultText(compact: "not_sent" | "submitted_unconfirmed" | "uncertain", runtime?: string | null): string {
-  const runtimeLabel = runtime === "codex" ? "Codex" : "Claude Code";
+  const runtimeLabel = runtime === "codex" ? "Codex" : runtime === "antigravity" ? "Antigravity" : "Claude Code";
   switch (compact) {
     case "submitted_unconfirmed": return `submitted, unconfirmed: OpenRig sent /compact and Enter to the seat; it does not check whether ${runtimeLabel} then started compacting.`;
     case "uncertain": return "uncertain: /compact may have reached the seat, possibly as text left in its input box without Enter; it was not retried.";
@@ -391,7 +395,7 @@ function manualReasonMessage(sessionName: string, reason: string): string {
     case "disabled":
       return `Preparation for '${sessionName}' ended when the policy was disabled; enabling it does not revive that attempt.`;
     case "runtime_filter":
-      return `Refused: '${sessionName}' is not a Claude (claude-code) seat. Manual compaction runs the Claude guided lifecycle only.`;
+      return `Refused: '${sessionName}' is not a supported managed-compaction runtime (claude-code, codex, antigravity).`;
     case "no_usage_data":
       return `Refused: no known context-usage sample for '${sessionName}' yet; not triggering blind. Retry once telemetry is fresh.`;
     case "mid_work":
