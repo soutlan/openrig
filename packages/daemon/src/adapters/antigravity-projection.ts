@@ -174,13 +174,13 @@ export function writeSafeAntigravitySeatFile(
   target: string,
   content: string | Buffer,
   fsOps?: AntigravityProjectionFsOps,
-  opts?: { skillsRoot?: string; seatSkillsRefused?: string },
+  opts?: { skillsRoot?: string; seatSkillsRefused?: string; mode?: number },
 ): void {
   assertAntigravitySeatFileSafe(seatRoot, target, opts);
   const useDirectDisk = !fsOps || DEFAULT_DISK_FS_OPS.has(fsOps);
   if (useDirectDisk) {
     if (isCanonicalSeatsLayout(seatRoot)) {
-      writeInsideSeatStorage(seatRoot, target, content);
+      writeInsideSeatStorage(seatRoot, target, content, opts?.mode);
       return;
     }
     const base = nodePath.resolve(seatRoot);
@@ -201,8 +201,9 @@ export function writeSafeAntigravitySeatFile(
       }
     }
     const tmp = `${target}.openrig-${process.pid}-${randomUUID()}.tmp`;
-    fs.writeFileSync(tmp, content, { flag: "wx" });
+    fs.writeFileSync(tmp, content, { flag: "wx", ...(opts?.mode !== undefined ? { mode: opts.mode } : {}) });
     try {
+      if (opts?.mode !== undefined) fs.chmodSync(tmp, opts.mode);
       let exists = false;
       try { fs.lstatSync(target); exists = true; } catch { exists = false; }
       if (exists) fs.renameSync(tmp, target);
@@ -851,9 +852,11 @@ function copyResourceTree(
       seatSkillsRefused: containment.seatSkillsRefused,
     });
     if (useDiskBytes) {
+      const mode = fs.statSync(source).mode & 0o777;
       writeSafeAntigravitySeatFile(containment.seatRoot, dest, fs.readFileSync(source), fsOps, {
         skillsRoot: containment.skillsRoot,
         seatSkillsRefused: containment.seatSkillsRefused,
+        mode,
       });
     } else {
       fsOps.mkdirp(targetDir);
@@ -871,9 +874,11 @@ function copyResourceTree(
       seatSkillsRefused: containment.seatSkillsRefused,
     });
     if (useDiskBytes) {
+      const mode = fs.statSync(srcFile).mode & 0o777;
       writeSafeAntigravitySeatFile(containment.seatRoot, destFile, fs.readFileSync(srcFile), fsOps, {
         skillsRoot: containment.skillsRoot,
         seatSkillsRefused: containment.seatSkillsRefused,
+        mode,
       });
     } else {
       fsOps.mkdirp(nodePath.dirname(destFile));
