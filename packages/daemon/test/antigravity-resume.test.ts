@@ -249,6 +249,88 @@ describe("Antigravity fail-closed resume pre-checks", () => {
     });
   });
 
+  it("refuses corrupt, empty, multi-row, or contradictory <id>.db even when conversation_summaries.db matches cwd", () => {
+    const convDir = path.join(homeDir, ".gemini", "antigravity-cli", "conversations");
+    fs.mkdirSync(convDir, { recursive: true });
+    const dbPath = path.join(convDir, `${CONV_ID}.db`);
+    const workspaceBUri = pathToFileURL(fs.realpathSync(workspaceB)).href;
+    const workspaceAUri = pathToFileURL(fs.realpathSync(workspaceA)).href;
+    writeSummariesDb(homeDir, CONV_ID, JSON.stringify([workspaceBUri]));
+
+    // 1. Zero-byte conversation DB must fail closed.
+    fs.writeFileSync(dbPath, Buffer.alloc(0));
+    expect(verifyAntigravityResumeTarget({ conversationId: CONV_ID, cwd: workspaceB, homeDir })).toMatchObject({
+      ok: false,
+      code: "invalid_conversation_db",
+      recovery: "attention_required",
+    });
+
+    // 2. Non-SQLite garbage conversation DB must fail closed.
+    fs.writeFileSync(dbPath, "not a sqlite database at all", "utf8");
+    expect(verifyAntigravityResumeTarget({ conversationId: CONV_ID, cwd: workspaceB, homeDir })).toMatchObject({
+      ok: false,
+      code: "invalid_conversation_db",
+      recovery: "attention_required",
+    });
+
+    // 3. Valid SQLite DB missing trajectory_metadata_blob table must fail closed.
+    fs.rmSync(dbPath, { force: true });
+    const missingTableDb = new Database(dbPath);
+    try {
+      missingTableDb.exec("CREATE TABLE other_table (id INTEGER)");
+    } finally {
+      missingTableDb.close();
+    }
+    expect(verifyAntigravityResumeTarget({ conversationId: CONV_ID, cwd: workspaceB, homeDir })).toMatchObject({
+      ok: false,
+      code: "invalid_conversation_db",
+      recovery: "attention_required",
+    });
+
+    // 4. Valid SQLite DB with corrupt protobuf payload must fail closed.
+    fs.rmSync(dbPath, { force: true });
+    const corruptProtoDb = new Database(dbPath);
+    try {
+      corruptProtoDb.exec("CREATE TABLE trajectory_metadata_blob (data BLOB)");
+      corruptProtoDb.prepare("INSERT INTO trajectory_metadata_blob (data) VALUES (?)").run(Buffer.from([0x0a, 0xff, 0xff]));
+    } finally {
+      corruptProtoDb.close();
+    }
+    expect(verifyAntigravityResumeTarget({ conversationId: CONV_ID, cwd: workspaceB, homeDir })).toMatchObject({
+      ok: false,
+      code: "invalid_conversation_db",
+      recovery: "attention_required",
+    });
+
+    // 5. Valid SQLite DB with multiple metadata rows must fail closed.
+    fs.rmSync(dbPath, { force: true });
+    const multiRowDb = new Database(dbPath);
+    try {
+      multiRowDb.exec("CREATE TABLE trajectory_metadata_blob (data BLOB)");
+      const blob = buildTrajectoryMetadataBlob({ sessionId: CONV_ID, workspaceUris: [workspaceBUri] });
+      multiRowDb.prepare("INSERT INTO trajectory_metadata_blob (data) VALUES (?)").run(blob);
+      multiRowDb.prepare("INSERT INTO trajectory_metadata_blob (data) VALUES (?)").run(blob);
+    } finally {
+      multiRowDb.close();
+    }
+    expect(verifyAntigravityResumeTarget({ conversationId: CONV_ID, cwd: workspaceB, homeDir })).toMatchObject({
+      ok: false,
+      code: "invalid_conversation_db",
+      recovery: "attention_required",
+    });
+
+    // 6. Valid DB recording workspace A must win over contradictory summary pointing to workspace B.
+    writeConversationDb(homeDir, CONV_ID, {
+      sessionId: CONV_ID,
+      workspaceUris: [workspaceAUri],
+    });
+    expect(verifyAntigravityResumeTarget({ conversationId: CONV_ID, cwd: workspaceB, homeDir })).toMatchObject({
+      ok: false,
+      code: "workspace_mismatch",
+      recovery: "attention_required",
+    });
+  });
+
   it("allows resume when regular DB + canonical realpath(cwd) match via trajectory blob or conversation_summaries.db", async () => {
     const symlinkWorkspace = path.join(tmpDir, "symlink-to-a");
     fs.symlinkSync(workspaceA, symlinkWorkspace);

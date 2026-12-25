@@ -17,8 +17,16 @@ import {
 } from "../src/adapters/antigravity-launch.js";
 import { AntigravityRuntimeAdapter } from "../src/adapters/antigravity-runtime-adapter.js";
 import type { TmuxAdapter } from "../src/adapters/tmux.js";
+import { ContextMonitor } from "../src/domain/context-monitor.js";
+import { ContextUsageStore } from "../src/domain/context-usage-store.js";
+import { EventBus } from "../src/domain/event-bus.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
-import type { NodeBinding } from "../src/domain/runtime-adapter.js";
+import { RigRepository } from "../src/domain/rig-repository.js";
+import type { NodeBinding, RuntimeAdapter } from "../src/domain/runtime-adapter.js";
+import { SessionRegistry } from "../src/domain/session-registry.js";
+import { StartupOrchestrator } from "../src/domain/startup-orchestrator.js";
+import type { SettingsStore } from "../src/domain/user-settings/settings-store.js";
+import { createFullTestDb } from "./helpers/test-app.js";
 
 const VALID_UUID = "e4332501-c5d6-44eb-a9f9-a131d0a4ab8a";
 
@@ -262,5 +270,107 @@ describe("Antigravity launch args, settings, and model/effort normalization", ()
     // Confirm buildAntigravityArgs uses the canonical runtime constant.
     expect(adapter.runtime).toBe(ANTIGRAVITY_RUNTIME);
     expect(buildAntigravityArgs({ agyCommand: "agy", settingsPath: "/tmp/s.json" }).args[0]).toBe("--no-server");
+  });
+
+  it("propagates occupant launchGeneration through StartupOrchestrator and ContextMonitor for antigravity seats", async () => {
+    const db = createFullTestDb();
+    try {
+      const rigRepo = new RigRepository(db);
+      const sessionRegistry = new SessionRegistry(db);
+      const eventBus = new EventBus(db);
+      const rig = rigRepo.createRig("demo");
+      const node = rigRepo.addNode(rig.id, "core.lead", { runtime: ANTIGRAVITY_RUNTIME, cwd: tmpDir });
+      const session = sessionRegistry.registerSession(node.id, "lead@demo");
+      const expectedGen = sessionRegistry.currentOccupantTenure(node.id)?.generationUuid;
+      expect(expectedGen).toBeTruthy();
+
+      const seenLaunchGenerations: Array<string | undefined> = [];
+      const seenReadyGenerations: Array<string | undefined> = [];
+      const adapter: RuntimeAdapter = {
+        runtime: ANTIGRAVITY_RUNTIME,
+        listInstalled: vi.fn(async () => []),
+        project: vi.fn(async () => ({ projected: [], skipped: [], failed: [] })),
+        deliverStartup: vi.fn(async () => ({ delivered: 0, failed: [] })),
+        checkReady: vi.fn(async (b) => {
+          seenReadyGenerations.push(b.launchGeneration);
+          return { ready: true };
+        }),
+        launchHarness: vi.fn(async (b) => {
+          seenLaunchGenerations.push(b.launchGeneration);
+          return { ok: true, resumeToken: VALID_UUID, resumeType: ANTIGRAVITY_RESUME_TYPE };
+        }),
+      };
+
+      const orchestrator = new StartupOrchestrator({
+        db,
+        sessionRegistry,
+        eventBus,
+        tmuxAdapter: createMockTmux(),
+        readinessSettings: {
+          resolveOne: () => ({ value: 30, source: "default", defaultValue: 30 }),
+        } as unknown as Pick<SettingsStore, "resolveOne">,
+        sleep: async () => {},
+      });
+
+      const binding: NodeBinding = {
+        id: "b1",
+        nodeId: node.id,
+        attachmentType: "tmux",
+        tmuxSession: "lead@demo",
+        tmuxWindow: null,
+        tmuxPane: "%1",
+        cmuxWorkspace: null,
+        cmuxSurface: null,
+        updatedAt: "",
+        cwd: tmpDir,
+      };
+
+      const result = await orchestrator.startNode({
+        rigId: rig.id,
+        nodeId: node.id,
+        sessionId: session.id,
+        sessionName: "lead@demo",
+        adapter,
+        binding,
+        plan: {
+          runtime: ANTIGRAVITY_RUNTIME,
+          cwd: tmpDir,
+          entries: [],
+          startup: { files: [], actions: [] },
+          conflicts: [],
+          noOps: [],
+          diagnostics: [],
+        },
+        resolvedStartupFiles: [],
+        startupActions: [],
+        isRestore: false,
+      });
+      expect(result.ok).toBe(true);
+      expect(seenLaunchGenerations).toEqual([expectedGen]);
+
+      // ContextMonitor deferred readiness re-check must also supply launchGeneration for antigravity.
+      sessionRegistry.updateStatus(session.id, "running");
+      sessionRegistry.updateStartupStatus(session.id, "failed");
+      sessionRegistry.updateBinding(node.id, { tmuxSession: "lead@demo", tmuxPane: "%1" });
+      const monitorReadyGenerations: Array<string | undefined> = [];
+      const monitor = new ContextMonitor(
+        db,
+        new ContextUsageStore(db, { stateDir: tmpDir, codexHomeDir: tmpDir }),
+        undefined,
+        undefined,
+        {
+          [ANTIGRAVITY_RUNTIME]: {
+            checkReady: async (b) => {
+              monitorReadyGenerations.push(b.launchGeneration);
+              return { ready: true };
+            },
+          },
+        },
+      );
+      await monitor.pollOnce();
+      expect(monitorReadyGenerations).toEqual([expectedGen]);
+    } finally {
+      db.close();
+    }
   });
 });

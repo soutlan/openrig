@@ -168,22 +168,46 @@ function uriOrPathToCanonicalPath(value: string): string | null {
   return nodePath.sep === "\\" ? canonical.toLowerCase() : canonical;
 }
 
-function readConversationDbOwnership(
-  dbPath: string,
-): { sessionId?: string; workspaceUris: string[] } | null {
+type ConversationDbOwnershipRead =
+  | { status: "recorded"; sessionId?: string; workspaceUris: string[] }
+  | { status: "no_metadata" }
+  | { status: "unreadable"; reason: string };
+
+function readConversationDbOwnership(dbPath: string, fileSize: number): ConversationDbOwnershipRead {
+  if (fileSize === 0) {
+    return { status: "unreadable", reason: "conversation database is empty (0 bytes)" };
+  }
   let db: Database.Database | undefined;
   try {
     db = new Database(dbPath, { readonly: true, fileMustExist: true });
     db.pragma("busy_timeout = 100");
+    const tableRow = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'trajectory_metadata_blob' LIMIT 1")
+      .get() as { name?: string } | undefined;
+    if (!tableRow?.name) {
+      return { status: "unreadable", reason: "missing trajectory_metadata_blob table" };
+    }
     const rows = db
-      .prepare("SELECT data FROM trajectory_metadata_blob WHERE length(data) <= ? LIMIT 2")
-      .all(MAX_METADATA_BLOB_BYTES) as Array<{ data?: unknown }>;
-    if (rows.length !== 1) return null;
+      .prepare("SELECT data, length(data) AS byte_len FROM trajectory_metadata_blob LIMIT 2")
+      .all() as Array<{ data?: unknown; byte_len?: unknown }>;
+    if (rows.length === 0) {
+      return { status: "no_metadata" };
+    }
+    if (rows.length > 1) {
+      return { status: "unreadable", reason: "multiple trajectory_metadata_blob rows" };
+    }
+    const byteLen = typeof rows[0]?.byte_len === "number" ? rows[0].byte_len : -1;
     const data = rows[0]?.data;
-    if (!(data instanceof Uint8Array)) return null;
-    return decodeTrajectoryOwnership(data);
-  } catch {
-    return null;
+    if (!(data instanceof Uint8Array) || byteLen < 0 || byteLen > MAX_METADATA_BLOB_BYTES || data.byteLength > MAX_METADATA_BLOB_BYTES) {
+      return { status: "unreadable", reason: "invalid or oversized trajectory_metadata_blob payload" };
+    }
+    const decoded = decodeTrajectoryOwnership(data);
+    if (!decoded) {
+      return { status: "unreadable", reason: "corrupt trajectory_metadata_blob protobuf payload" };
+    }
+    return { status: "recorded", sessionId: decoded.sessionId, workspaceUris: decoded.workspaceUris };
+  } catch (error) {
+    return { status: "unreadable", reason: (error as Error).message };
   } finally {
     try {
       db?.close();
@@ -274,8 +298,16 @@ export function verifyAntigravityResumeTarget(
     };
   }
 
-  const dbOwnership = readConversationDbOwnership(dbPath);
-  if (dbOwnership?.sessionId && dbOwnership.sessionId !== conversationId) {
+  const dbOwnership = readConversationDbOwnership(dbPath, stat.size);
+  if (dbOwnership.status === "unreadable") {
+    return {
+      ok: false,
+      code: "invalid_conversation_db",
+      recovery: "attention_required",
+      message: `Antigravity resume refused: conversation database could not be verified (${dbOwnership.reason}).`,
+    };
+  }
+  if (dbOwnership.status === "recorded" && dbOwnership.sessionId && dbOwnership.sessionId !== conversationId) {
     return {
       ok: false,
       code: "conversation_id_mismatch",
@@ -284,12 +316,11 @@ export function verifyAntigravityResumeTarget(
     };
   }
 
-  const summariesDbPath = nodePath.join(agyRoot, "conversation_summaries.db");
-  const summaryUris = readSummaryDbWorkspaceUris(summariesDbPath, conversationId);
-  const recordedUris = [
-    ...(dbOwnership?.workspaceUris ?? []),
-    ...summaryUris,
-  ];
+  // When the conversation DB itself records workspace URIs, treat them as strictly authoritative:
+  // never fall back to or merge with conversation_summaries.db (prevents cross-workspace resume).
+  const recordedUris = dbOwnership.status === "recorded" && dbOwnership.workspaceUris.length > 0
+    ? dbOwnership.workspaceUris
+    : readSummaryDbWorkspaceUris(nodePath.join(agyRoot, "conversation_summaries.db"), conversationId);
   const workspacePaths = [...new Set(
     recordedUris
       .map(uriOrPathToCanonicalPath)
