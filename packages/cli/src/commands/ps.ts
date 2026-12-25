@@ -67,6 +67,8 @@ export interface NodeEntry {
   runtime: string | null;
   configuredAccount?: string | null;
   model: string | null;
+  effort?: string | null;
+  cliVersion?: string | null;
   modelObservation?: ModelObservation;
   turnResults?: RecentTurnResults;
   /** #3513: the Remote Control session the seat's own hooks last reported (null sessionId: seen absent); null or absent
@@ -253,6 +255,8 @@ const ALLOWED_NODE_FIELDS = new Set([
   "communityHarness",
   "launchWrapper",
   "model",
+  "effort",
+  "cliVersion",
   "modelObservation",
   "turnResults",
   "remoteControl",
@@ -833,6 +837,8 @@ export function compactNodeProjection(nodes: NodeEntry[]): Array<Record<string, 
       ...(n.communityHarness ? { communityHarness: n.communityHarness } : {}),
       ...(n.launchWrapper?.length ? { launchWrapper: n.launchWrapper } : {}),
       model: n.model ?? null,
+      ...(n.effort != null ? { effort: n.effort } : {}),
+      ...(n.cliVersion ? { cliVersion: n.cliVersion } : {}),
       // Compact tuple: [literal model, evidence source, native record time].
       // Full JSON / --fields retain the complete labelled object and occupant generation.
       modelObservation: !observation ? null : observation.status === "observed"

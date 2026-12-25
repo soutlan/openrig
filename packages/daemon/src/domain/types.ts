@@ -1038,6 +1038,8 @@ export interface NodeInventoryEntry {
   effort: string | null;
   /** Where `effort` came from. `runtime_default` means no configured level is known. */
   effortSource: "seat_choice" | "authored" | "runtime_default";
+  /** Observed runtime CLI version (e.g. agy semver) when reported by a verified live telemetry sample. */
+  cliVersion?: string | null;
   agentRef: string | null;
   profile: string | null;
   codexConfigProfile?: string | null;
@@ -2013,7 +2015,7 @@ export interface ContextUsage {
   // entries) — kept distinct from "runner_reported" because the token
   // threshold's reader treats runner_reported rows as non-samples, and `rig ps`
   // renders the two labels differently.
-  source: "claude_statusline_json" | "codex_token_count_jsonl" | "pi_usage_entries" | "runner_reported" | "omp_extension_json" | null;
+  source: "claude_statusline_json" | "codex_token_count_jsonl" | "pi_usage_entries" | "runner_reported" | "omp_extension_json" | "antigravity_statusline_json" | null;
   /** Claude: of the model's full context window, on every Claude Code version; null when a 2.1.336+ sample lacks the
    *  token fields to derive it. */
   usedPercentage: number | null;

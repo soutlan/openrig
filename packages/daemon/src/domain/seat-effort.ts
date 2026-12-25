@@ -2,6 +2,7 @@ import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import type Database from "better-sqlite3";
 import { lstartToMinTs } from "./codex-thread-id.js";
 import { piThinkingValue } from "../adapters/pi-runner-protocol.js";
+import { readAntigravityNativeEffort } from "./antigravity-telemetry.js";
 import {
   codexProcessArgv, observeClaudePaneRuntime, observeCodexPaneProcess, processArgv,
   type NativeProcessRow,
@@ -123,13 +124,13 @@ export const LATEST_WINS_EFFORT_PRECEDENCE: EffortPrecedenceRule = {
 
 export const effortPrecedence: EffortPrecedenceRule = LATEST_WINS_EFFORT_PRECEDENCE;
 
-export type EffortRuntime = "claude-code" | "codex" | "pi" | "omp" | "omp-tui";
+export type EffortRuntime = "claude-code" | "codex" | "pi" | "omp" | "omp-tui" | "antigravity";
 
 const ompEffortLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 
 /** Levels each runtime is known to accept (Codex 0.153.4's service lists these when it rejects one;
  *  Claude Code's --effort levels; Pi's `--thinking` levels from `pi --help`, the same at the tested
- *  0.87.1 baseline and 1.3.0). A level outside the list is saved with a warning, never refused:
+ *  0.87.1 baseline and 1.3.0; Antigravity's `--effort` levels). A level outside the list is saved with a warning, never refused:
  *  versions and models move, and the runtime's own answer is what the report shows. */
 export const KNOWN_EFFORT_LEVELS: Record<EffortRuntime, readonly string[]> = {
   codex: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
@@ -137,11 +138,12 @@ export const KNOWN_EFFORT_LEVELS: Record<EffortRuntime, readonly string[]> = {
   omp: ompEffortLevels,
   "omp-tui": ompEffortLevels,
   pi: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+  antigravity: ["none", "low", "medium", "high", "xhigh", "max"],
 };
 
 export function unknownLevelWarning(runtime: EffortRuntime, level: string | null): string | undefined {
   if (level === null || KNOWN_EFFORT_LEVELS[runtime].includes(level)) return undefined;
-  const name = runtime === "codex" ? "Codex" : runtime === "pi" ? "Pi" : runtime === "omp-tui" || runtime === "omp" ? "OMP" : "Claude Code";
+  const name = runtime === "codex" ? "Codex" : runtime === "pi" ? "Pi" : runtime === "omp-tui" || runtime === "omp" ? "OMP" : runtime === "antigravity" ? "Antigravity" : "Claude Code";
   const consequence = runtime === "pi"
     ? "Pi doesn't reject the turn: it ignores a level it doesn't know (printing a warning) and keeps the level it would use without the flag (a model suffix, the resumed session's level, or its default)"
     : "the runtime may reject every turn until it is changed";
@@ -157,7 +159,7 @@ export function emittedEffortFromArgv(runtime: EffortRuntime, argv: string[]): {
   let found: string | null = null;
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index]!;
-    if (runtime === "claude-code") {
+    if (runtime === "claude-code" || runtime === "antigravity") {
       if (arg === "--effort") { found = argv[index + 1] ?? null; index += 1; }
       else if (arg.startsWith("--effort=")) found = arg.slice("--effort=".length);
     } else if (runtime === "pi" || runtime === "omp" || runtime === "omp-tui") {
@@ -199,6 +201,7 @@ const TAIL_BYTES = 4_000_000;
  * so it is never reported as this launch's effort.
  */
 export function readNativeEffort(runtime: Exclude<EffortRuntime, "pi" | "omp" | "omp-tui">, transcriptPath: string | null, processStartedAt: string | null): NativeEffortObservation {
+  if (runtime === "antigravity") return readAntigravityNativeEffort(transcriptPath, processStartedAt);
   if (!transcriptPath) return { state: "not_verified", detail: "The native transcript for this session isn't known to OpenRig." };
   const since = lstartToMinTs(processStartedAt ?? undefined);
   if (since === undefined) return { state: "not_verified", detail: "The running process's start time could not be read, so a turn can't be tied to this launch." };
