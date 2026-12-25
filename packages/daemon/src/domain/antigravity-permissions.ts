@@ -7,7 +7,7 @@ import nodePath from "node:path";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { getOpenRigHome } from "../openrig-compat.js";
-import { seatSkillPaths } from "./seat-skill-storage.js";
+import { insideSeatStorage, seatSkillPaths, writeInsideSeatStorage } from "./seat-skill-storage.js";
 import { builtinLaunchPosture } from "./permission-policy/policy-ref.js";
 import type { EventBus } from "./event-bus.js";
 import type { PersistedEvent, RigEvent } from "./types.js";
@@ -230,17 +230,36 @@ export function readAntigravitySeatPermissions(filePath: string): AntigravitySea
   }
 }
 
+function isCanonicalSeatsRoot(seatRoot: string): boolean {
+  const anchor = nodePath.dirname(nodePath.dirname(nodePath.dirname(nodePath.resolve(seatRoot))));
+  return nodePath.basename(anchor) === "seats";
+}
+
+function assertSafePermissionsFilePath(filePath: string): string {
+  const seatRoot = nodePath.dirname(nodePath.resolve(filePath));
+  if (isCanonicalSeatsRoot(seatRoot) && !insideSeatStorage(seatRoot, filePath)) {
+    throw new Error(`${filePath} is not inside this seat's storage (a link on the way); not written`);
+  }
+  return seatRoot;
+}
+
 /** Atomically persist per-seat Antigravity permissions to `permissions.json`. */
 export function writeAntigravitySeatPermissions(
   filePath: string,
   record: AntigravitySeatPermissionsRecord,
 ): void {
   const validated = validateStoredRecord(record, filePath);
+  const payload = `${JSON.stringify(validated, null, 2)}\n`;
+  const seatRoot = assertSafePermissionsFilePath(filePath);
+  if (isCanonicalSeatsRoot(seatRoot)) {
+    writeInsideSeatStorage(seatRoot, filePath, payload);
+    return;
+  }
   const dir = nodePath.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(tmp, `${JSON.stringify(validated, null, 2)}\n`, "utf-8");
+    fs.writeFileSync(tmp, payload, { encoding: "utf-8", flag: "wx" });
     fs.renameSync(tmp, filePath);
   } catch (error) {
     try { fs.unlinkSync(tmp); } catch { /* ignore cleanup errors */ }
@@ -264,12 +283,7 @@ export function persistAntigravitySpecPermissions(
 ): string | null {
   if (input.rules === undefined && input.mcp === undefined) return null;
   const filePath = antigravityPermissionsFilePath(key, openrigHome);
-  let existing: AntigravitySeatPermissionsRecord | null = null;
-  try {
-    existing = readAntigravitySeatPermissions(filePath);
-  } catch {
-    existing = null;
-  }
+  const existing = readAntigravitySeatPermissions(filePath);
   const next: AntigravitySeatPermissionsRecord = {
     schema: ANTIGRAVITY_PERMISSIONS_SCHEMA,
     ...(existing?.mode ? { mode: existing.mode } : {}),
@@ -457,6 +471,8 @@ export function antigravityBaselineAllowRules(openrigHome?: string): string[] {
  * `<homeDir>/.gemini/antigravity-cli/settings.json`.
  * Never reads or leaks global `permissions.allow` or `permissions.ask`.
  * Strictly honors injectable `homeDir` or `process.env.HOME`.
+ * Treats missing file (ENOENT) as empty; fails closed on any other read error,
+ * malformed JSON, or invalid `permissions.deny` shape so host protections are never dropped.
  */
 export function readGlobalAntigravityDenyFloor(opts?: {
   homeDir?: string;
@@ -467,22 +483,50 @@ export function readGlobalAntigravityDenyFloor(opts?: {
   let raw: string;
   try {
     raw = (opts?.readFile ?? ((p: string) => fs.readFileSync(p, "utf-8")))(settingsPath);
-  } catch {
-    return [];
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
-    const permissions = (parsed as Record<string, unknown>).permissions;
-    if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) return [];
-    const deny = (permissions as Record<string, unknown>).deny;
-    if (!Array.isArray(deny)) return [];
-    return dedupeStrings(
-      deny.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0 && !/[\0\r\n]/.test(entry)),
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return [];
+    throw new Error(
+      `Cannot read global Antigravity settings at ${settingsPath} to enforce host permissions.deny floor (${(error as Error).message}).`,
     );
-  } catch {
-    return [];
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch (error) {
+    throw new Error(
+      `Malformed global Antigravity settings at ${settingsPath}; refusing to drop host permissions.deny floor (${(error as Error).message}).`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `Invalid global Antigravity settings at ${settingsPath}: expected a JSON object.`,
+    );
+  }
+  const permissions = (parsed as Record<string, unknown>).permissions;
+  if (permissions === undefined) return [];
+  if (!permissions || typeof permissions !== "object" || Array.isArray(permissions)) {
+    throw new Error(
+      `Invalid permissions block in global Antigravity settings at ${settingsPath}: expected an object.`,
+    );
+  }
+  const deny = (permissions as Record<string, unknown>).deny;
+  if (deny === undefined) return [];
+  if (!Array.isArray(deny)) {
+    throw new Error(
+      `Invalid permissions.deny in global Antigravity settings at ${settingsPath}: expected an array of rule strings.`,
+    );
+  }
+  const validRules: string[] = [];
+  for (let i = 0; i < deny.length; i++) {
+    const entry = deny[i];
+    if (typeof entry !== "string" || entry.trim().length === 0 || /[\0\r\n]/.test(entry)) {
+      throw new Error(
+        `Invalid permissions.deny[${i}] in global Antigravity settings at ${settingsPath}: expected a non-empty single-line string.`,
+      );
+    }
+    validRules.push(entry);
+  }
+  return dedupeStrings(validRules);
 }
 
 /**
@@ -550,12 +594,12 @@ export function applyAntigravitySetPermissions<TSeat extends ApplyAntigravitySet
   );
 
   try {
-    let existing: AntigravitySeatPermissionsRecord | null = null;
-    let invalidStored: string | null = null;
-    try {
-      existing = readAntigravitySeatPermissions(filePath);
-    } catch (error) {
-      invalidStored = (error as Error).message;
+    // Fail closed if existing permissions.json is corrupt or unreadable so partial updates
+    // never silently wipe unrelated deny rules or MCP opt-out restrictions.
+    const existing = readAntigravitySeatPermissions(filePath);
+    let previousRaw: Buffer | null = null;
+    if (existing !== null) {
+      previousRaw = fs.readFileSync(filePath);
     }
 
     const base: AntigravitySeatPermissionsRecord = existing ?? {
@@ -570,7 +614,7 @@ export function applyAntigravitySetPermissions<TSeat extends ApplyAntigravitySet
 
     if (input.rules !== undefined) {
       const validatedRules = validateAntigravityPermissionRules(input.rules, "antigravity_permissions");
-      from = invalidStored ? { state: "invalid", error: invalidStored } : (base.rules ?? null);
+      from = base.rules ?? null;
       to = validatedRules;
       next = {
         ...base,
@@ -585,7 +629,7 @@ export function applyAntigravitySetPermissions<TSeat extends ApplyAntigravitySet
     } else if (input.antigravityMcp !== undefined) {
       const trimmed = input.antigravityMcp.trim();
       const nextMcp: AntigravityMcp | null = trimmed === "inherit" ? null : validateAntigravityMcp(trimmed, "antigravity_mcp");
-      from = invalidStored ? { state: "invalid", error: invalidStored } : (base.mcp ?? null);
+      from = base.mcp ?? null;
       to = nextMcp;
       next = {
         ...base,
@@ -604,9 +648,7 @@ export function applyAntigravitySetPermissions<TSeat extends ApplyAntigravitySet
       const nextMode: AntigravityPermissionMode | null = trimmed === "inherit"
         ? null
         : validateAntigravityPermissionMode(trimmed, "mode");
-      from = invalidStored
-        ? { state: "invalid", error: invalidStored }
-        : (base.mode ? { runtime: "antigravity", mode: base.mode } : null);
+      from = base.mode ? { runtime: "antigravity", mode: base.mode } : null;
       to = nextMode ? { runtime: "antigravity", mode: nextMode } : null;
       next = {
         ...base,
@@ -625,7 +667,13 @@ export function applyAntigravitySetPermissions<TSeat extends ApplyAntigravitySet
     const changed = JSON.stringify(from) !== JSON.stringify(to);
     let persisted: PersistedEvent | null = null;
     if (changed) {
-      writeAntigravitySeatPermissions(filePath, next);
+      const validatedNext = validateStoredRecord(next, filePath);
+      const nextPayload = `${JSON.stringify(validatedNext, null, 2)}\n`;
+      assertSafePermissionsFilePath(filePath);
+      const dir = nodePath.dirname(filePath);
+      fs.mkdirSync(dir, { recursive: true });
+      assertSafePermissionsFilePath(filePath);
+      const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
       const event: RigEvent = eventType === "node.permission_rules_changed"
         ? {
             type: "node.permission_rules_changed",
@@ -648,9 +696,45 @@ export function applyAntigravitySetPermissions<TSeat extends ApplyAntigravitySet
             source: "seat_selection",
             effect: "future_launches_only",
           };
-      persisted = input.db.transaction(() => input.eventBus.persistWithinTransaction(event))();
+
+      let replaced = false;
+      let committed = false;
+      try {
+        fs.writeFileSync(tmp, nextPayload, { encoding: "utf-8", flag: "wx" });
+        persisted = input.db.transaction(() => {
+          const ev = input.eventBus.persistWithinTransaction(event);
+          assertSafePermissionsFilePath(filePath);
+          fs.renameSync(tmp, filePath);
+          replaced = true;
+          return ev;
+        })();
+        committed = true;
+      } catch (error) {
+        if (replaced && !committed) {
+          try {
+            if (previousRaw !== null) {
+              const restoreTmp = `${filePath}.restore.${process.pid}.${randomUUID()}.tmp`;
+              fs.writeFileSync(restoreTmp, previousRaw, { flag: "wx" });
+              fs.renameSync(restoreTmp, filePath);
+            } else {
+              fs.unlinkSync(filePath);
+            }
+          } catch {
+            // best-effort rollback when SQLite commit fails after file swap
+          }
+        }
+        throw error;
+      } finally {
+        try { fs.unlinkSync(tmp); } catch { /* ignore ENOENT after rename */ }
+      }
     }
-    if (persisted) input.eventBus.notifySubscribers(persisted);
+    if (persisted) {
+      try {
+        input.eventBus.notifySubscribers(persisted);
+      } catch {
+        // Post-commit notification errors must not misreport a committed mutation as refused.
+      }
+    }
     return { ok: true, seat: input.seat, from, to, changed, effect };
   } catch (error) {
     return { ok: false, code: "permission_selection_refused", message: (error as Error).message };

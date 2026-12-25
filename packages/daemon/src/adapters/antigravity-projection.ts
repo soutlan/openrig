@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { stringify as stringifyYaml } from "yaml";
 import {
   damagedManagedBlockNote,
@@ -24,8 +24,15 @@ import {
   unpairedMarkerNote,
 } from "../domain/managed-blocks.js";
 import type { ProjectionEntry, ProjectionPlan } from "../domain/projection-planner.js";
+import { isGitMetadataPath } from "../domain/resource-file-path.js";
 import type { NodeBinding, ProjectionResult } from "../domain/runtime-adapter.js";
-import { seatRootOfSkills, seatSkillPaths } from "../domain/seat-skill-storage.js";
+import {
+  insideSeatStorage,
+  seatRootOfSkills,
+  seatSkillPaths,
+  seatSkillWriteRefusal,
+  writeInsideSeatStorage,
+} from "../domain/seat-skill-storage.js";
 
 /** Explicit 15 valid core tools accepted by `agy 1.6.4` custom `--agent` executor registry. */
 export const ANTIGRAVITY_CORE_TOOLS = [
@@ -92,8 +99,10 @@ export interface AntigravityProjectionFsOps {
   realpath?(path: string): string;
 }
 
+const DEFAULT_DISK_FS_OPS = new WeakSet<AntigravityProjectionFsOps>();
+
 export function defaultAntigravityProjectionFsOps(): AntigravityProjectionFsOps {
-  return {
+  const ops: AntigravityProjectionFsOps = {
     readFile: (p) => fs.readFileSync(p, "utf-8"),
     writeFile: (p, c) => fs.writeFileSync(p, c, "utf-8"),
     exists: (p) => fs.existsSync(p),
@@ -108,6 +117,103 @@ export function defaultAntigravityProjectionFsOps(): AntigravityProjectionFsOps 
     },
     realpath: (p) => fs.realpathSync(p),
   };
+  DEFAULT_DISK_FS_OPS.add(ops);
+  return ops;
+}
+
+function isCanonicalSeatsLayout(root: string): boolean {
+  const resolved = nodePath.resolve(root);
+  const anchor = nodePath.dirname(nodePath.dirname(nodePath.dirname(resolved)));
+  return nodePath.basename(anchor) === "seats";
+}
+
+function isPathContainedWithoutSymlinks(anchor: string, target: string, kind: "file" | "folder"): boolean {
+  const base = nodePath.resolve(anchor);
+  const resolved = nodePath.resolve(target);
+  const relative = nodePath.relative(base, resolved);
+  if (relative === "" && kind === "file") return false;
+  if (relative === ".." || relative.startsWith(`..${nodePath.sep}`) || nodePath.isAbsolute(relative)) return false;
+  const parts = relative === "" ? [] : relative.split(nodePath.sep);
+  const chain = [base, ...parts.map((_, i) => nodePath.join(base, ...parts.slice(0, i + 1)))];
+  for (let i = 0; i < chain.length; i++) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(chain[i]!);
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
+    if (stat.isSymbolicLink()) return false;
+    const last = i === chain.length - 1;
+    if (!last || kind === "folder" ? !stat.isDirectory() : !stat.isFile()) return false;
+  }
+  return true;
+}
+
+export function assertAntigravitySeatFileSafe(
+  seatRoot: string,
+  target: string,
+  opts?: { skillsRoot?: string; seatSkillsRefused?: string },
+): void {
+  if (opts?.seatSkillsRefused) {
+    throw new Error(opts.seatSkillsRefused);
+  }
+  if (opts?.skillsRoot && isCanonicalSeatsLayout(seatRoot)) {
+    const refusal = seatSkillWriteRefusal(opts.skillsRoot, target);
+    if (refusal) throw new Error(refusal);
+  }
+  const safe = isCanonicalSeatsLayout(seatRoot)
+    ? insideSeatStorage(seatRoot, target)
+    : isPathContainedWithoutSymlinks(seatRoot, target, "file");
+  if (!safe) {
+    throw new Error(`${target} is not inside this seat's storage (a link on the way); not written`);
+  }
+}
+
+export function writeSafeAntigravitySeatFile(
+  seatRoot: string,
+  target: string,
+  content: string | Buffer,
+  fsOps?: AntigravityProjectionFsOps,
+  opts?: { skillsRoot?: string; seatSkillsRefused?: string },
+): void {
+  assertAntigravitySeatFileSafe(seatRoot, target, opts);
+  const useDirectDisk = !fsOps || DEFAULT_DISK_FS_OPS.has(fsOps);
+  if (useDirectDisk) {
+    if (isCanonicalSeatsLayout(seatRoot)) {
+      writeInsideSeatStorage(seatRoot, target, content);
+      return;
+    }
+    const base = nodePath.resolve(seatRoot);
+    fs.mkdirSync(base, { recursive: true });
+    if (!isPathContainedWithoutSymlinks(base, base, "folder")) {
+      throw new Error(`${base} is not a folder OpenRig can write seat storage in`);
+    }
+    let current = base;
+    const relDir = nodePath.relative(base, nodePath.dirname(nodePath.resolve(target)));
+    if (relDir) {
+      for (const part of relDir.split(nodePath.sep)) {
+        current = nodePath.join(current, part);
+        try { fs.mkdirSync(current); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+        const st = fs.lstatSync(current);
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`${current} is not a folder inside this seat's storage`);
+        }
+      }
+    }
+    const tmp = `${target}.openrig-${process.pid}-${randomUUID()}.tmp`;
+    fs.writeFileSync(tmp, content, { flag: "wx" });
+    try {
+      let exists = false;
+      try { fs.lstatSync(target); exists = true; } catch { exists = false; }
+      if (exists) fs.renameSync(tmp, target);
+      else fs.linkSync(tmp, target);
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    }
+    return;
+  }
+  fsOps.mkdirp(nodePath.dirname(target));
+  fsOps.writeFile(target, typeof content === "string" ? content : content.toString("utf-8"));
 }
 
 function sanitizeAgentSegment(value: string): string {
@@ -125,24 +231,31 @@ function sanitizeSessionSegment(value: string): string {
 }
 
 /**
- * Deterministic per-seat `--agent` identifier: `openrig-<rig>-<seat>`.
+ * Deterministic, collision-resistant per-seat `--agent` identifier:
+ * `openrig-<rig>-<seat>-<hash8>` derived from the complete un-normalized identity.
  */
 export function antigravityAgentName(identity: {
+  rigId?: string | null;
   rig?: string | null;
   seat?: string | null;
   sessionName?: string | null;
 }): string {
-  if (identity.rig?.trim() && identity.seat?.trim()) {
-    return `openrig-${sanitizeAgentSegment(identity.rig)}-${sanitizeAgentSegment(identity.seat)}`;
+  if ((identity.rig?.trim() || identity.rigId?.trim()) && identity.seat?.trim()) {
+    const rigLabel = identity.rig?.trim() || identity.rigId!.trim();
+    const rigKey = identity.rigId?.trim() || rigLabel;
+    const seatKey = identity.seat.trim();
+    const hash = createHash("sha256").update(`${rigKey}\0${seatKey}`).digest("hex").slice(0, 8);
+    return `openrig-${sanitizeAgentSegment(rigLabel)}-${sanitizeAgentSegment(seatKey)}-${hash}`;
   }
   const session = identity.sessionName?.trim() ?? "";
+  const hash = createHash("sha256").update(`session\0${session || "seat"}`).digest("hex").slice(0, 8);
   const atIndex = session.lastIndexOf("@");
   if (atIndex > 0 && atIndex < session.length - 1) {
     const seatPart = session.slice(0, atIndex);
     const rigPart = session.slice(atIndex + 1);
-    return `openrig-${sanitizeAgentSegment(rigPart)}-${sanitizeAgentSegment(seatPart)}`;
+    return `openrig-${sanitizeAgentSegment(rigPart)}-${sanitizeAgentSegment(seatPart)}-${hash}`;
   }
-  return `openrig-${sanitizeAgentSegment(session || "seat")}`;
+  return `openrig-${sanitizeAgentSegment(session || "seat")}-${hash}`;
 }
 
 /**
@@ -189,6 +302,7 @@ export function resolveAntigravitySeatStoragePaths(input: {
       : nodePath.join(nodePath.dirname(nodePath.resolve(input.stateRoot ?? seatRoot)), "antigravity-agents");
 
   const agentName = antigravityAgentName({
+    rigId: input.seatIdentity?.rigId ?? null,
     rig: input.seatIdentity?.rigName ?? input.seatIdentity?.rigId ?? null,
     seat: input.seatIdentity?.logicalId ?? null,
     sessionName: input.sessionName ?? null,
@@ -224,7 +338,7 @@ export function listAntigravityGuidanceFiles(
   const files: string[] = [];
   if (!fsOps.exists(guidancePath)) return files;
   files.push(nodePath.resolve(guidancePath));
-  for (let i = 2; i <= 100; i++) {
+  for (let i = 2; ; i++) {
     const next = antigravityGuidanceChunkPath(guidancePath, i);
     if (!fsOps.exists(next)) break;
     files.push(nodePath.resolve(next));
@@ -332,10 +446,17 @@ export function mergeAntigravityGuidanceBlock(
   opts?: {
     replaceBlockIds?: readonly string[];
     maxBytes?: number;
+    seatRoot?: string;
   },
 ): { ok: boolean; files: string[]; warnings: string[] } {
+  const seatRoot = opts?.seatRoot ?? nodePath.dirname(nodePath.resolve(guidancePath));
+  assertAntigravitySeatFileSafe(seatRoot, guidancePath);
+
   const warnings: string[] = [];
   const existingFiles = listAntigravityGuidanceFiles(guidancePath, fsOps);
+  for (const file of existingFiles) {
+    assertAntigravitySeatFileSafe(seatRoot, file);
+  }
   const combinedExisting = existingFiles
     .map((file) => stripRuleFrontmatter(fsOps.readFile(file)).trim())
     .filter((part) => part.length > 0)
@@ -359,20 +480,20 @@ export function mergeAntigravityGuidanceBlock(
 
   const maxBytes = opts?.maxBytes ?? ANTIGRAVITY_RULE_MAX_BYTES;
   const chunks = splitAntigravityGuidanceBody(nextCombined, maxBytes);
-  fsOps.mkdirp(nodePath.dirname(guidancePath));
 
   const writtenFiles: string[] = [];
   for (let i = 0; i < chunks.length; i++) {
     const target = antigravityGuidanceChunkPath(guidancePath, i + 1);
     const rendered = `${ANTIGRAVITY_RULE_FRONTMATTER}${chunks[i]!}\n`;
-    fsOps.writeFile(target, rendered);
+    writeSafeAntigravitySeatFile(seatRoot, target, rendered, fsOps);
     writtenFiles.push(nodePath.resolve(target));
   }
 
-  // Clean up any stale trailing chunks when content shrank.
-  for (let i = chunks.length + 1; i <= existingFiles.length + 5; i++) {
+  // Clean up any stale trailing chunks when content shrank (without following symlinks).
+  for (let i = chunks.length + 1; ; i++) {
     const stale = antigravityGuidanceChunkPath(guidancePath, i);
     if (!fsOps.exists(stale)) break;
+    assertAntigravitySeatFileSafe(seatRoot, stale);
     if (fsOps.removeFile) {
       fsOps.removeFile(stale);
     } else {
@@ -484,8 +605,8 @@ export function materializeAntigravityHooksJson(input: {
   const materialized = replaceTemplateTokens(parsed, candidatePluginRoot, input.nodeExecutable);
   assertValidAntigravityHooksManifest(materialized);
 
-  fsOps.mkdirp(nodePath.dirname(input.targetHooksPath));
-  fsOps.writeFile(input.targetHooksPath, `${JSON.stringify(materialized, null, 2)}\n`);
+  const seatRoot = nodePath.dirname(nodePath.resolve(input.targetHooksPath));
+  writeSafeAntigravitySeatFile(seatRoot, input.targetHooksPath, `${JSON.stringify(materialized, null, 2)}\n`, fsOps);
   return nodePath.resolve(input.targetHooksPath);
 }
 
@@ -677,8 +798,24 @@ export function materializeAntigravitySeatAgent(input: {
     skillsPaths,
   });
 
+  if (!isPathContainedWithoutSymlinks(input.paths.agentsDir, input.paths.agentFilePath, "file")) {
+    throw new Error(`${input.paths.agentFilePath} is not inside Antigravity agents directory (a link on the way); not written`);
+  }
   fsOps.mkdirp(input.paths.agentsDir);
-  fsOps.writeFile(input.paths.agentFilePath, markdown);
+  if (DEFAULT_DISK_FS_OPS.has(fsOps)) {
+    const tmp = `${input.paths.agentFilePath}.openrig-${process.pid}-${randomUUID()}.tmp`;
+    fs.writeFileSync(tmp, markdown, { encoding: "utf-8", flag: "wx" });
+    try {
+      let exists = false;
+      try { fs.lstatSync(input.paths.agentFilePath); exists = true; } catch { exists = false; }
+      if (exists) fs.renameSync(tmp, input.paths.agentFilePath);
+      else fs.linkSync(tmp, input.paths.agentFilePath);
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    }
+  } else {
+    fsOps.writeFile(input.paths.agentFilePath, markdown);
+  }
 
   const registration = registerAntigravityAgentsDir({
     agentsDir: input.paths.agentsDir,
@@ -696,6 +833,7 @@ function copyResourceTree(
   fsOps: AntigravityProjectionFsOps,
   source: string,
   targetDir: string,
+  containment: { seatRoot: string; skillsRoot: string; seatSkillsRefused?: string },
 ): void {
   let files: string[] = [];
   if (fsOps.listFiles) {
@@ -705,19 +843,43 @@ function copyResourceTree(
       files = [];
     }
   }
-  fsOps.mkdirp(targetDir);
+  const useDiskBytes = DEFAULT_DISK_FS_OPS.has(fsOps);
   if (files.length === 0) {
     const dest = nodePath.join(targetDir, nodePath.basename(source));
-    if (fsOps.copyFile) fsOps.copyFile(source, dest);
-    else fsOps.writeFile(dest, fsOps.readFile(source));
+    assertAntigravitySeatFileSafe(containment.seatRoot, dest, {
+      skillsRoot: containment.skillsRoot,
+      seatSkillsRefused: containment.seatSkillsRefused,
+    });
+    if (useDiskBytes) {
+      writeSafeAntigravitySeatFile(containment.seatRoot, dest, fs.readFileSync(source), fsOps, {
+        skillsRoot: containment.skillsRoot,
+        seatSkillsRefused: containment.seatSkillsRefused,
+      });
+    } else {
+      fsOps.mkdirp(targetDir);
+      if (fsOps.copyFile) fsOps.copyFile(source, dest);
+      else fsOps.writeFile(dest, fsOps.readFile(source));
+    }
     return;
   }
   for (const rel of files) {
+    if (isGitMetadataPath(rel)) continue;
     const srcFile = nodePath.join(source, rel);
     const destFile = nodePath.join(targetDir, rel);
-    fsOps.mkdirp(nodePath.dirname(destFile));
-    if (fsOps.copyFile) fsOps.copyFile(srcFile, destFile);
-    else fsOps.writeFile(destFile, fsOps.readFile(srcFile));
+    assertAntigravitySeatFileSafe(containment.seatRoot, destFile, {
+      skillsRoot: containment.skillsRoot,
+      seatSkillsRefused: containment.seatSkillsRefused,
+    });
+    if (useDiskBytes) {
+      writeSafeAntigravitySeatFile(containment.seatRoot, destFile, fs.readFileSync(srcFile), fsOps, {
+        skillsRoot: containment.skillsRoot,
+        seatSkillsRefused: containment.seatSkillsRefused,
+      });
+    } else {
+      fsOps.mkdirp(nodePath.dirname(destFile));
+      if (fsOps.copyFile) fsOps.copyFile(srcFile, destFile);
+      else fsOps.writeFile(destFile, fsOps.readFile(srcFile));
+    }
   }
 }
 
@@ -726,6 +888,8 @@ function projectPortablePluginSkills(
   plan: ProjectionPlan,
   skillsDir: string,
   fsOps: AntigravityProjectionFsOps,
+  containment: { seatRoot: string; skillsRoot: string; seatSkillsRefused?: string },
+  warnings: string[],
 ): boolean {
   if (entry.pluginType && entry.pluginType !== "auto") return false;
   const pluginSkillsRoot = nodePath.join(entry.absolutePath, "skills");
@@ -758,7 +922,13 @@ function projectPortablePluginSkills(
     if (directSkillIds.has(id)) continue;
     const sourceSkillDir = nodePath.join(pluginSkillsRoot, id);
     if (!fsOps.exists(nodePath.join(sourceSkillDir, "SKILL.md"))) continue;
-    copyResourceTree(fsOps, sourceSkillDir, nodePath.join(skillsDir, id));
+    const destSkillDir = nodePath.join(skillsDir, id);
+    // Never displace an existing skill already in seat storage (operator-owned or reconciled).
+    if (fsOps.exists(destSkillDir)) {
+      warnings.push(`antigravity: kept existing skill ${id} (shadowed plugin skill from ${entry.effectiveId})`);
+      continue;
+    }
+    copyResourceTree(fsOps, sourceSkillDir, destSkillDir, containment);
     copied = true;
   }
   return copied;
@@ -785,8 +955,12 @@ export function projectAntigravitySeat(input: {
   const failed: Array<{ effectiveId: string; error: string }> = [];
   const warnings: string[] = [];
 
-  fsOps.mkdirp(paths.seatRoot);
-  fsOps.mkdirp(paths.skillsDir);
+  const containment = {
+    seatRoot: paths.seatRoot,
+    skillsRoot: paths.skillsDir,
+    seatSkillsRefused: input.binding.seatSkillsRefused,
+  };
+  const reconcilerManagesPluginSkills = Boolean(input.binding.seatSkillsRoot);
 
   let selectedCorePluginRoot: string | undefined;
 
@@ -802,6 +976,7 @@ export function projectAntigravitySeat(input: {
         const content = fsOps.readFile(entry.absolutePath);
         const merged = mergeAntigravityGuidanceBlock(fsOps, paths.guidancePath, entry.effectiveId, content, {
           replaceBlockIds: entry.effectiveId === "openrig-start.md" ? ["using-openrig.md"] : [],
+          seatRoot: paths.seatRoot,
         });
         warnings.push(...merged.warnings);
         if (merged.ok) projected.push(entry.effectiveId);
@@ -815,7 +990,7 @@ export function projectAntigravitySeat(input: {
           warnings.push(`antigravity: kept edited skill ${entry.effectiveId}`);
           continue;
         }
-        copyResourceTree(fsOps, entry.absolutePath, nodePath.join(paths.skillsDir, entry.effectiveId));
+        copyResourceTree(fsOps, entry.absolutePath, nodePath.join(paths.skillsDir, entry.effectiveId), containment);
         projected.push(entry.effectiveId);
         continue;
       }
@@ -829,7 +1004,11 @@ export function projectAntigravitySeat(input: {
         if (isCorePlugin) {
           selectedCorePluginRoot = entry.absolutePath;
         }
-        const copiedSkills = projectPortablePluginSkills(entry, plan, paths.skillsDir, fsOps);
+        // When seatSkillsRoot is bound, the ownership-aware skill loadout reconciler owns
+        // portable plugin skills (preserving operator-owned shadowed skills).
+        const copiedSkills = reconcilerManagesPluginSkills
+          ? false
+          : projectPortablePluginSkills(entry, plan, paths.skillsDir, fsOps, containment, warnings);
         if (isCorePlugin || copiedSkills) projected.push(entry.effectiveId);
         else skipped.push(entry.effectiveId);
         continue;

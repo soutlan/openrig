@@ -451,11 +451,16 @@ export class AntigravityResumeAdapter {
       effectivePermissionMode = mapped.permissionMode;
     }
 
-    const permissions = compileAntigravitySettingsPermissions({
-      openrigHome: this.openrigHome,
-      seatRules: stored?.rules ?? null,
-      homeDir: this.homeDir,
-    });
+    let permissions: ReturnType<typeof compileAntigravitySettingsPermissions>;
+    try {
+      permissions = compileAntigravitySettingsPermissions({
+        openrigHome: this.openrigHome,
+        seatRules: stored?.rules ?? null,
+        homeDir: this.homeDir,
+      });
+    } catch (error) {
+      return { ok: false, code: "attention_required", message: (error as Error).message };
+    }
 
     let agentName: string;
     try {

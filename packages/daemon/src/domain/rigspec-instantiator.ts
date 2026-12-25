@@ -878,9 +878,6 @@ export class PodRigInstantiator {
               cwdOverride: opts?.cwdOverride,
             });
             opts?.recordCreated?.(materializedRigId, node.id);
-            if (member.runtime === "antigravity" && (member.antigravityPermissions !== undefined || member.antigravityMcp !== undefined)) {
-              persistAntigravitySpecPermissions({ rigId: materializedRigId, logicalId: qualifiedId }, { rules: member.antigravityPermissions, mcp: member.antigravityMcp });
-            }
             logicalIdToNodeId.set(qualifiedId, node.id);
             const assignedAccount = assignedAccounts.get(member);
             if (assignedAccount) this.recordStartedOnAccount(materializedRigId, node.id, deriveCanonicalSessionName(pod.id, member.id, currentRig.rig.name), assignedAccount);
@@ -1965,6 +1962,9 @@ export class PodRigInstantiator {
           opts?.recordCreated?.(rigId, node.id);
           const defaultWarning = new NativePermissionStore(this.deps.db).recordNewTeamDefault(node.id);
           if (defaultWarning) podInstantiateWarnings.push(defaultWarning);
+          if (member.runtime === "antigravity" && (member.antigravityPermissions !== undefined || member.antigravityMcp !== undefined)) {
+            persistAntigravitySpecPermissions({ rigId, logicalId: qualifiedId }, { rules: member.antigravityPermissions, mcp: member.antigravityMcp });
+          }
           return node.id;
         });
         let nodeId: string;
@@ -2404,6 +2404,9 @@ export class PodRigInstantiator {
       nodeId: node.id,
       logicalId: input.qualifiedId,
     });
+    if (input.member.runtime === "antigravity" && (input.member.antigravityPermissions !== undefined || input.member.antigravityMcp !== undefined)) {
+      persistAntigravitySpecPermissions({ rigId: input.rigId, logicalId: input.qualifiedId }, { rules: input.member.antigravityPermissions, mcp: input.member.antigravityMcp });
+    }
     return { node, event };
   }
 
@@ -3080,10 +3083,12 @@ export class PodRigInstantiator {
     const claudeSeatPlugin = input.member.runtime === "claude-code" ? seatSkillPluginDirForNode(this.db, input.nodeId) : undefined;
     const claudeSeatSkillsRoot = claudeSeatPlugin ? nodePath.join(claudeSeatPlugin, "skills") : undefined;
     const codexSeatSkillsRoot = input.member.runtime === "codex" ? seatSkillPathsForNode(this.db, input.nodeId)?.skillsRoot : undefined;
+    const antigravitySeatSkillsRoot = input.member.runtime === "antigravity" ? seatSkillPathsForNode(this.db, input.nodeId)?.skillsRoot : undefined;
     // Where a link refused this seat's storage, its skills are planned (and refused) there, not in the project.
-    const refusedSeatSkillsRoot = claudeSeatSkillsRoot || codexSeatSkillsRoot ? undefined : refusedSeatSkillsRootForNode(this.db, input.nodeId)?.skillsRoot;
+    const refusedSeatSkillsRoot = claudeSeatSkillsRoot || codexSeatSkillsRoot || antigravitySeatSkillsRoot ? undefined : refusedSeatSkillsRootForNode(this.db, input.nodeId)?.skillsRoot;
     const claudeSkillTargetRoot = input.member.runtime === "claude-code" ? claudeSeatSkillsRoot ?? refusedSeatSkillsRoot : undefined;
     const codexSkillTargetRoot = input.member.runtime === "codex" ? codexSeatSkillsRoot ?? refusedSeatSkillsRoot : undefined;
+    const antigravitySkillTargetRoot = input.member.runtime === "antigravity" ? antigravitySeatSkillsRoot ?? refusedSeatSkillsRoot : undefined;
     // #4547: a Claude seat's destination is resolved once here, from the rig's spec, and the same file goes to the conflict
     // check below and to startNode's delivery.
     const claudeManagedBlock = input.member.runtime === "claude-code" ? refreshRigClaudeManagedBlockFile(this.deps.rigRepo, input.rigId) : undefined;
@@ -3107,6 +3112,8 @@ export class PodRigInstantiator {
             // OPR.0.7.0.13: a Claude seat's skills are written to its own storage, so an edit there is what to protect.
             : input.member.runtime === "claude-code" && category === "skill" && claudeSkillTargetRoot
               ? nodePath.join(resourceDirectoryPath(claudeSkillTargetRoot, effectiveId), "SKILL.md")
+            : input.member.runtime === "antigravity" && category === "skill" && antigravitySkillTargetRoot
+              ? nodePath.join(resourceDirectoryPath(antigravitySkillTargetRoot, effectiveId), "SKILL.md")
             : category === "skill" && adapter.skillTargetPath
               ? adapter.skillTargetPath(launchResult.binding.tmuxSession, effectiveId)
               : claudeConflictTargetPath(

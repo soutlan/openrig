@@ -889,6 +889,23 @@ export function reconcileSkillLoadout(input: {
   location?: SkillLoadoutLocation;
 }): ReconcileSkillLoadoutResult {
   const cwd = nodePath.resolve(input.cwd);
+  if (input.runtime === "antigravity" && !input.location) {
+    return {
+      ok: false,
+      applied: false,
+      freshLaunchRequired: false,
+      runtime: input.runtime,
+      targetRoot: cwd,
+      manifestPath: ownershipManifestPath(cwd, input.runtime),
+      receipts: [],
+      removed: [],
+      errors: [{
+        code: "antigravity_seat_location_required",
+        message: "Antigravity skills are isolated per seat and cannot be reconciled into a shared workspace folder; pass a per-seat location (or use --seat).",
+        path: cwd,
+      }],
+    };
+  }
   const targetRoot = input.location ? nodePath.resolve(input.location.targetRoot) : targetRootFor(input.runtime, cwd);
   const manifestPath = input.location ? nodePath.resolve(input.location.manifestPath) : ownershipManifestPath(cwd, input.runtime);
   const qualify = (skill: OwnedSkill): OwnedSkill => input.location ? { ...skill, qualifiedName: input.location.qualifiedName(skill.id) } : skill;
