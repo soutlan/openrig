@@ -946,8 +946,9 @@ function identityContradiction(n: NodeEntry): "shell" | "otherRuntime" | "proofF
   if (verdict?.verdict !== "mismatch" || verdict.reason !== "process_identity_mismatch" || !command) return null;
   if (IDENTITY_SHELLS.has(command)) return "shell";
   // The identity check's own order: the seat's runtime matches first, then the other runtime contradicts it.
-  if (n.runtime === "claude-code" && !command.includes("claude") && command.includes("codex")) return "otherRuntime";
-  if (n.runtime === "codex" && !command.includes("codex") && command.includes("claude")) return "otherRuntime";
+  if (n.runtime === "claude-code" && !command.includes("claude") && (command.includes("codex") || command === "agy")) return "otherRuntime";
+  if (n.runtime === "codex" && !command.includes("codex") && (command.includes("claude") || command === "agy")) return "otherRuntime";
+  if (n.runtime === "antigravity" && command !== "agy" && (command.includes("claude") || command.includes("codex"))) return "otherRuntime";
   return "proofFailed";
 }
 

@@ -8,6 +8,7 @@ import { parseSqliteUtcMs } from "./sqlite-time.js";
 import { eventsRewriteCount } from "./event-rewrites.js";
 import { AGENT_RUNNER_HOSTED_PI_RPC, SessionRegistry, physicalSessionName, recordedRunner, sessionCommunityRunnerSelect } from "./session-registry.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
+import { normalizeAntigravityHookInput } from "./antigravity-activity.js";
 import type Database from "better-sqlite3";
 import type { EventBus } from "./event-bus.js";
 import type { AgentActivity, PersistedEvent, RunnerObservation, RunnerObservations } from "./types.js";
@@ -42,6 +43,9 @@ export interface HookActivityInput {
   sessionId?: string | null;
   /** Claude Code's own permission_mode on the hook ("default" is Manual); kept only for a Claude seat's known modes. */
   permissionMode?: string | null;
+  /** Antigravity Stop hook fields: fullyIdle=false keeps the seat running; terminationReason refines Stop subtype. */
+  fullyIdle?: boolean | null;
+  terminationReason?: string | null;
 }
 
 export type RecordHookActivityResult =
@@ -267,6 +271,13 @@ export class AgentActivityStore {
     // absence recorded as its own state, never false-fresh). No record-time
     // resolver call — the live-gen resolver is used only at READ, for the comparison.
     const generation = input.generation ?? null;
+    const normalized = normalizeAntigravityHookInput({
+      seatRuntime: session.runtime,
+      hookEvent: input.hookEvent,
+      subtype: input.subtype ?? null,
+      fullyIdle: input.fullyIdle,
+      terminationReason: input.terminationReason,
+    });
     const activity = normalizeHookActivity({
       // Stamp the emitter's claimed runtime (consumers such as the provider
       // tap filter on it); semantics that depend on the runtime use the seat's.
@@ -274,8 +285,8 @@ export class AgentActivityStore {
       seatRuntime: session.runtime,
       communityRunner: recordedRunner(session.community_runner),
       piRpc: session.community_runner === AGENT_RUNNER_HOSTED_PI_RPC,
-      hookEvent: input.hookEvent,
-      subtype: input.subtype ?? null,
+      hookEvent: normalized.hookEvent,
+      subtype: normalized.subtype,
       sampledAt,
       eventAt,
       generation,
@@ -1054,6 +1065,7 @@ export function hookEventState(rawEvent: string | null | undefined, rawSubtype: 
   }
   // The runner posts Stop when its child process exits: nothing is at a prompt, so it isn't idle.
   if (rawEvent === "Stop" && isRunnerExit(rawSubtype, seatRuntime, communityRunner)) return "unknown";
+  if (seatRuntime === "antigravity" && rawEvent === "Stop" && rawSubtype === "not_fully_idle") return "running";
   if (rawEvent === "Stop" || rawEvent === "SessionEnd" || rawEvent === "stop" || rawEvent === "idle") return "idle";
   return "unknown";
 }

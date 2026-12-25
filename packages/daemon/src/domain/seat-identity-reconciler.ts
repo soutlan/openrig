@@ -127,8 +127,9 @@ export function classifyPaneRuntimeMatch(
   if (expectedRuntime === "codex" && cmd.includes("codex")) return "match";
 
   // Cross-runtime contradiction (a DIFFERENT agent occupies the pane).
-  if (expectedRuntime === "claude-code" && cmd.includes("codex")) return "mismatch";
-  if (expectedRuntime === "codex" && cmd.includes("claude")) return "mismatch";
+  if (expectedRuntime === "claude-code" && (cmd.includes("codex") || cmd === "agy")) return "mismatch";
+  if (expectedRuntime === "codex" && (cmd.includes("claude") || cmd === "agy")) return "mismatch";
+  if (expectedRuntime === "antigravity" && (cmd.includes("claude") || cmd.includes("codex"))) return "mismatch";
 
   // A bare shell where an agent runtime was expected — the agent process is
   // gone or an orphan/squat shell occupies the pane.

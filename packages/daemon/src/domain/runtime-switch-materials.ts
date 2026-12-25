@@ -19,7 +19,7 @@ import { readSeatEffort } from "./seat-effort.js";
 import type { ClaudeManagedBlockFile } from "./managed-blocks.js";
 
 /** A seat's runtime for a switch: a built-in one, or a community harness's name, which its installed preset defines. */
-export type SwitchRuntime = "codex" | "claude-code" | "pi" | "omp" | "omp-tui" | (string & {});
+export type SwitchRuntime = "codex" | "claude-code" | "pi" | "omp" | "omp-tui" | "antigravity" | (string & {});
 
 /** Where an effective target setting came from. `kept`: the seat's own value, which an account move within one runtime keeps.
  *  `native_default` means OpenRig passes no flag. */
@@ -127,7 +127,9 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
       // The instantiator's targets for the same runtime, with the target's own seat storage for skills.
       resolveTargetPath: (category, effectiveId, root, sourcePath) => category === "skill"
         ? nodePath.join(seatSkills.skillsRoot, effectiveId, "SKILL.md")
-        : claudeConflictTargetPath(category, effectiveId, root, sourcePath, runtime === "claude-code" ? input.claudeManagedBlockFile : undefined),
+        : runtime === "antigravity" && category === "guidance"
+          ? nodePath.join(seatSkills.root, "guidance.md")
+          : claudeConflictTargetPath(category, effectiveId, root, sourcePath, runtime === "claude-code" ? input.claudeManagedBlockFile : undefined),
       lastHashLookup: (file) => manifests.lastHash(file) });
     if (!projected.ok) throw new Error(`The seat's materials can't be planned for ${runtime}: ${projected.errors.join("; ")}`);
     plan = projected.plan;
@@ -145,7 +147,7 @@ export function planRuntimeSwitchMaterials(input: RuntimeSwitchMaterialsInput): 
 
   // Saved startup files are runtime-neutral except the seat-skills pointer and a Codex seat's catalog; those are rebuilt
   // for the target. Managed guidance the target projects isn't also delivered as a file (the launch's own rule).
-  const sourceSeat = node.runtime === "codex" || node.runtime === "claude-code" || node.runtime === "pi" || node.runtime === "omp-tui"
+  const sourceSeat = node.runtime === "codex" || node.runtime === "claude-code" || node.runtime === "pi" || node.runtime === "omp-tui" || node.runtime === "antigravity"
     ? seatSkillPaths({ rigId: node.rigId, logicalId: node.logicalId, runtime: node.runtime }, input.openrigHome) : undefined;
   const pointer = seatSkillsPointerStartupFile();
   const projectedGuidance = new Set(plan.entries

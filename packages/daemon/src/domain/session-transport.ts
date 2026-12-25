@@ -19,6 +19,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { CLAUDE_CLEAR_HINT, CLAUDE_NOT_STATUS_LINE_ROW, CLAUDE_REMOTE_CONTROL_ROWS, CLAUDE_STATUS_DECORATIONS, CLAUDE_STATUS_WARNINGS, COLLAPSED_PASTE, composerRegion, isComposerFooter, isClaudePasteHint, inspectStartupStagedText, QUEUED_PLACEHOLDER, startupLonePasteLabel, startupNoInputLine, startupOwnCollapsedPaste, startupSubmissionEvidence, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_EVIDENCE_WAIT_MS, STARTUP_SUBMIT_RETRIES, type StartupSubmissionEvidence } from "./startup-submission-evidence.js";
 import { watchPromptSubmit, type PromptSubmitWatch } from "./prompt-submit-watch.js";
 import {
+  annotateAntigravityInputBox,
+  classifyAntigravityPaneActivity,
+  inspectAntigravityComposerInput,
+  verifyAntigravityForegroundProcess,
+} from "../adapters/antigravity-pane-classifier.js";
+import {
   composerContainsOwnedText,
   composerNumberedChoicePattern,
   composerPromptClassForRuntime,
@@ -652,6 +658,7 @@ function styledTextLines(screen: string) {
  * freshness and text elsewhere in the pane are not evidence that input is empty.
  */
 export function inspectComposerInput(snapshot: ComposerSnapshot | null, runtime: string | null = null, owned?: import("./composer-prompts.js").ComposerOwnership): ComposerInput {
+  if (runtime === "antigravity") return inspectAntigravityComposerInput(snapshot);
   const promptClass = composerPromptClassForRuntime(runtime);
   if (!snapshot) return unknown("capture_unavailable");
   if (snapshot.inMode) return unknown("pane_in_mode", snapshot.cursor);
@@ -933,6 +940,9 @@ function endsAtOmpApproval(linesBelowHints: string[]): boolean {
 }
 
 export function classifyPaneActivity(paneContent: string, options: ClassifyPaneOptions = {}): PaneActivityClassification {
+  if (options.runtime === "antigravity") {
+    return classifyAntigravityPaneActivity(paneContent, options);
+  }
   if (options.composerSnapshot) {
     const snapshot = options.composerSnapshot;
     const { ghost } = inspectComposerInput(snapshot, options.runtime);
@@ -4536,13 +4546,16 @@ export class SessionTransport {
             existingInput = { target, classification, rows: input?.rows ?? [], suggestionRows: input?.suggestionRows ?? [],
               cursor: input?.cursor ?? null, fullContentsVisible: !!input && input.state !== "unknown" && !input.collapsedPaste,
               ...(input?.unknownReason ? { reason: input.unknownReason } : {}), cleared: false };
-            // Only seen typed or pasted text stops the override. An input that can't be read is not
-            // evidence of text, so the override delivers and says it couldn't read the input.
-            const stopped = classification === "typed_or_pasted";
+            // Only seen typed or pasted text stops the override (plus unreadable composer on Antigravity,
+            // where steer / override fails closed so it never types over an unread draft or prompt card).
+            const stoppedUnknown = runtime === "antigravity" && classification === "unreadable";
+            const stopped = classification === "typed_or_pasted" || stoppedUnknown;
             const audit = this.recordPromptOverride({ ...auditInput, input: { classification, visibleRows: existingInput.rows.length,
               suggestionRows: existingInput.suggestionRows.length, choice: unchecked ? "type_without_checking" : "inspect",
               outcome: stopped ? "stopped" : "proceed", clearAttempted: false } });
             if (!audit.ok) sendAdvisory = `prompt-override: audit unavailable (${audit.reason}).`;
+            if (stoppedUnknown) throw new DeliveryGuardError("override_input_unknown",
+              "Antigravity composer input could not be verified empty (unreadable screen or active prompt card). Nothing was typed. Inspect the pane before retrying.");
             if (stopped) throw new DeliveryGuardError("override_input_present",
               "Existing typed or pasted input (author unknown). Nothing was typed. Inspect the shown input, deliberately clear the prompt with native/tmux controls, then retry. Manual clearing is outside OpenRig's lease and observation checks and is not recorded.");
             if (classification === "unreadable") sendAdvisory = [sendAdvisory, "Input could not be read and was not cleared; this send may join or submit existing text."].filter(Boolean).join(" ");
@@ -4649,7 +4662,7 @@ export class SessionTransport {
     // input-box reader sees them. Under an explicit refuse, a typed box refuses as a recognized draft does, before any
     // input; under deliver, the result only says the message joined it. A transport without the setting's reader, a
     // send with its own input rule (managed compaction, a deliberate interaction) and an unreadable box are unchanged.
-    const boxRuntime = runtime === "claude-code" || runtime === "codex" ? runtime : null;
+    const boxRuntime = runtime === "claude-code" || runtime === "codex" || runtime === "antigravity" ? runtime : null;
     const draftChoice = boxRuntime && !opts?.preserveInput && !promptOverride && !draftAdvised && !guardOwnLeftover ? this.draftDeliveryChoice() : undefined;
     if (boxRuntime && draftChoice) {
       let box = await this.captureInputBox(readTarget, boxRuntime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName);
@@ -4702,7 +4715,7 @@ export class SessionTransport {
       beforeEnter?.();
     } : opts?.beforeWrite;
     const preserveInput = opts?.preserveInput ? async () => {
-      const readBox = async () => runtime === "claude-code" || runtime === "codex"
+      const readBox = async () => runtime === "claude-code" || runtime === "codex" || runtime === "antigravity"
         ? this.captureInputBox(readTarget, runtime, { remainingMs: INPUT_BOX_READ_DEADLINE_MS }, readTarget !== sessionName) : null;
       const box = opts?.readinessFromPaneOnly && runtime === "claude-code"
         ? (await this.readAtReadableSize(sessionName, { width: 120, height: 40 }, { remainingMs: CAPTURE_READABLE_BUDGET_MS }, readBox)).value
@@ -5385,6 +5398,10 @@ export class SessionTransport {
         listProcesses: this.listProcesses, expectedToken: resumeToken, rotation });
       if (native && await this.tmuxAdapter.getPanePid(pane).catch(() => null) === native.panePid) return null;
     }
+    if (runtime === "antigravity" && pane) {
+      const verified = await verifyAntigravityForegroundProcess({ target: readTarget, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
+      if (verified.ok && await this.tmuxAdapter.getPanePid(pane).catch(() => null) === verified.panePid) return null;
+    }
     return paneCommand.replace(/^-/, "");
   }
 
@@ -5980,7 +5997,7 @@ export class SessionTransport {
   /** The input box, or unknown when its reads don't finish within the budget's remaining time (or none is left): the
    *  pane text is already in hand, so a slow read never holds the capture. The time spent comes off the budget. A read
    *  still pending then settles on its own, unused. */
-  private async captureInputBox(target: string, runtime: "claude-code" | "codex", budget: InputBoxBudget, bound = false): Promise<InputBoxAnnotation> {
+  private async captureInputBox(target: string, runtime: "claude-code" | "codex" | "antigravity", budget: InputBoxBudget, bound = false): Promise<InputBoxAnnotation> {
     if (budget.remainingMs <= 0) return annotateInputBox(null, null, runtime, { budgetSpent: true });
     const started = this.now().getTime();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -5999,7 +6016,7 @@ export class SessionTransport {
    *  that resized, in between is reported as moved; when only one read succeeds, its reading is passed on as seen once.
    *  `bound` means the target is an exact pane selector (a bound pane), not a literal session name, so the screen is
    *  read from that pane. Never throws. */
-  private async readInputBoxAnnotation(target: string, runtime: "claude-code" | "codex", bound: boolean): Promise<InputBoxAnnotation> {
+  private async readInputBoxAnnotation(target: string, runtime: "claude-code" | "codex" | "antigravity", bound: boolean): Promise<InputBoxAnnotation> {
     try {
       const before = await this.tmuxAdapter.getPaneCursorPosition(target);
       const screen = bound
@@ -6147,8 +6164,9 @@ export class SessionTransport {
       );
     };
 
-    // A Claude seat is checked with its real pane, occupant and recorded conversation (#1477); others keep the stand-in.
+    // A Claude or Antigravity seat is checked with its real pane, occupant and recorded conversation; others keep the stand-in.
     const claude = snapshot.runtime === "claude-code";
+    const antigravity = snapshot.runtime === "antigravity";
     const rotation = claude ? claudeResumeRotation(snapshot) : null;
     const probeBinding: NodeBinding = {
       id: `session-transport:${snapshot.session_id}`,
@@ -6156,12 +6174,12 @@ export class SessionTransport {
       attachmentType: "tmux",
       tmuxSession: sessionName,
       tmuxWindow: null,
-      tmuxPane: claude ? snapshot.binding_pane : null,
+      tmuxPane: claude || antigravity ? snapshot.binding_pane : null,
       cmuxWorkspace: null,
       cmuxSurface: null,
       updatedAt: "",
       cwd: snapshot.cwd ?? "",
-      ...(claude && snapshot.occupant_generation ? { launchGeneration: snapshot.occupant_generation } : {}),
+      ...((claude || antigravity) && snapshot.occupant_generation ? { launchGeneration: snapshot.occupant_generation } : {}),
     };
 
     let timeoutTimer: NodeJS.Timeout | undefined;
@@ -6171,7 +6189,7 @@ export class SessionTransport {
 
     let readiness: ReadinessResult;
     try {
-      readiness = await Promise.race([checker.checkReady(probeBinding, ...(claude && snapshot.resume_token ? [{ resumeToken: snapshot.resume_token, ...(rotation ? { resumeRotation: rotation } : {}) }] : [])), timeoutPromise]);
+      readiness = await Promise.race([checker.checkReady(probeBinding, ...((claude || antigravity) && snapshot.resume_token ? [{ resumeToken: snapshot.resume_token, ...(rotation ? { resumeRotation: rotation } : {}) }] : [])), timeoutPromise]);
     } catch {
       return false;
     } finally {
@@ -6359,7 +6377,7 @@ function inputBoxRows(lines: string[], runtime: "claude-code" | "codex"): { firs
 export function annotateInputBox(
   styledScreen: string | null,
   cursor: { x: number; y: number; width: number; height: number } | null,
-  runtime: "claude-code" | "codex",
+  runtime: "claude-code" | "codex" | "antigravity",
   opts: {
     cursorMoved?: boolean;
     timedOut?: boolean;
@@ -6368,6 +6386,7 @@ export function annotateInputBox(
     cursorSeenOnce?: { x: number; y: number } | null;
   } = {},
 ): InputBoxAnnotation {
+  if (runtime === "antigravity") return annotateAntigravityInputBox(styledScreen, cursor, opts);
   const harness = runtime === "codex" ? "Codex" : "Claude Code";
   const result = (status: InputBoxAnnotation["status"], confidence: InputBoxAnnotation["confidence"], hint: string,
     input: InputBoxSpan | null = null, suggestion: InputBoxSpan | null = null, evidence: string[] = []): InputBoxAnnotation =>

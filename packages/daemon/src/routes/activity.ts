@@ -38,6 +38,11 @@ import { isClaudeRateLimitHook } from "../domain/provider/claude-interruption.js
 import {
   PiUsageEntriesStore, hasPiUsageChargesTable, hasPiUsageEntriesTable, validPiProviderCharge, validPiUsageFact,
 } from "../domain/pi-usage-entries-store.js";
+import {
+  antigravityHookEvidenceOverride,
+  handleAntigravitySessionIdentity,
+  isAntigravityCrossRuntimeHook,
+} from "../domain/antigravity-activity.js";
 
 // ── S19 A4 — the ingest half of the adapter seam: hook events reach the ONE oracle ──
 // (SeatActivityService) through this translation, so AgentActivityStore is reduced to a
@@ -91,6 +96,8 @@ export function evidenceFromHookActivity(input: {
     return { ...base, activity: "unknown", needsInput: { count: 0, reason: null },
       usageLimit: { resetsAt: input.activity.resetsAt ?? null } };
   }
+  const antigravityEv = antigravityHookEvidenceOverride({ runtime: input.runtime, activity: input.activity, base });
+  if (antigravityEv) return antigravityEv;
   switch (input.activity.state) {
     case "running":
       return { ...base, activity: "working", needsInput: { count: 0, reason: null },
@@ -560,6 +567,12 @@ async function postHook(c: Context, installTokenAccepted: boolean): Promise<Resp
         }
         type = validation.resumeType;
         token = validation.token;
+      } else if (switchRole.targetRuntime === "antigravity" || runtime === "antigravity") {
+        if (runtime !== switchRole.targetRuntime) return c.json({ ok: true, ignored: switchRole.role, tokenPersisted: false });
+        const validation = validateResumeToken("antigravity", body.sessionId);
+        if (!validation.ok) return c.json({ ok: true, ignored: switchRole.role, tokenPersisted: false });
+        type = validation.resumeType;
+        token = validation.token;
       }
       store.db.prepare(`UPDATE seat_runtime_switches SET successor_resume_type = ?, successor_resume_token = ?,
         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND committed_at IS NULL`)
@@ -586,6 +599,9 @@ async function postHook(c: Context, installTokenAccepted: boolean): Promise<Resp
     const resolved = store.resolveSession({ sessionName, nodeId, runtime });
     if (!resolved) {
       return c.json({ ok: false, code: "session_not_found", error: `No session found for ${sessionName}` }, 404);
+    }
+    if (runtime === "antigravity" || resolved.runtime === "antigravity") {
+      return handleAntigravitySessionIdentity({ c, body, sessionId, sessionName, runtime, resolved, sessionRegistry, eventBus });
     }
     // OMP session identity (hook or seat) is strict: the exact seat name, the
     // seat's own runtime, the current occupant generation, and a materialized
@@ -1136,6 +1152,8 @@ function recordHookActivity(c: Context, store: AgentActivityStore, body: Record<
     resetsAt: limitResetsAt(body),
     sessionId: stringOrNull(body.sessionId),
     permissionMode: stringOrNull(body.permissionMode),
+    ...(typeof body.fullyIdle === "boolean" ? { fullyIdle: body.fullyIdle } : {}),
+    terminationReason: stringOrNull(body.terminationReason),
   });
 
   if (!result.ok) {
@@ -1629,6 +1647,7 @@ function namesClaudeTranscript(transcriptPath: unknown, sessionId: string): bool
  *    report still counts unless that process inherited the marker.
  *  A report without transcriptPathPresent (an older relay) or without a session id counts as the seat's, as before. */
 function reportedByAnotherRuntime(body: Record<string, unknown>): boolean {
+  if (isAntigravityCrossRuntimeHook(body)) return true;
   if (body.transcriptPathPresent !== true || typeof body.sessionId !== "string") return false;
   const claudeTranscript = namesClaudeTranscript(body.transcriptPath, body.sessionId);
   if (body.runtime === "claude-code") return !claudeTranscript;

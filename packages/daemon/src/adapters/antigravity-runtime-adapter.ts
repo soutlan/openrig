@@ -32,8 +32,12 @@ import {
   findAntigravityProcessInPane,
   verifyAntigravitySidecarForProcess,
   type AntigravityLaunchFsOps,
+  type AntigravityLaunchOutcome,
   type AntigravitySeatLauncher,
+  type AntigravitySidecar,
 } from "./antigravity-launch.js";
+import type { AppliedLaunchObservation } from "../domain/permission-drift.js";
+import type { InPlaceAntigravityLauncher, PreparedAntigravityRestart } from "./antigravity-restart-in-place.js";
 import { verifyAntigravityResumeTarget } from "./antigravity-resume.js";
 import {
   listAntigravitySkillDirs,
@@ -68,8 +72,9 @@ export interface AntigravityRuntimeAdapterDeps {
   homeDir?: string;
 }
 
-export class AntigravityRuntimeAdapter implements RuntimeAdapter {
+export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigravityLauncher {
   readonly runtime = ANTIGRAVITY_RUNTIME;
+  readonly homeDir?: string;
   private readonly tmux: TmuxAdapter;
   private readonly fs: AntigravityAdapterFsOps;
   private readonly launcher: AntigravitySeatLauncher;
@@ -80,7 +85,6 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
   private readonly resolveSeatIdentityBySession?: (sessionName: string) => AntigravitySeatIdentity | null;
   private readonly boundPaneForSession: AntigravityRuntimeAdapterDeps["boundPaneForSession"];
   private readonly listProcesses: typeof listNativeProcessesOrThrow;
-  private readonly homeDir?: string;
 
   constructor(deps: AntigravityRuntimeAdapterDeps) {
     this.tmux = deps.tmux;
@@ -463,5 +467,181 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
     }
 
     return { ready: true };
+  }
+
+  readSidecar(sessionName: string): AntigravitySidecar | null {
+    return this.launcher.readSidecar(sessionName);
+  }
+
+  async prepareRestart(
+    binding: NodeBinding,
+    opts: { conversationId: string; preview?: boolean },
+  ): Promise<({ ok: true } & PreparedAntigravityRestart) | { ok: false; error: string }> {
+    if (!binding.tmuxSession) {
+      return { ok: false, error: "No tmux session bound — cannot prepare Antigravity restart" };
+    }
+    const paths = this.resolveSeatPaths(binding);
+    let stored: AntigravitySeatPermissionsRecord | null = null;
+    try {
+      stored = this.readStoredPermissions(paths);
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+
+    const seatRules = binding.antigravityPermissions ?? stored?.rules ?? null;
+    const mcp = binding.antigravityMcp ?? stored?.mcp ?? null;
+    const inheritMcp = mcp !== "none";
+
+    let effectivePosture = binding.launchPosture;
+    let effectivePermissionMode = binding.permissionMode;
+    if (!effectivePermissionMode && stored?.mode) {
+      const mapped = mapAntigravityPermissionPolicy({ explicitMode: stored.mode });
+      effectivePosture = mapped.launchPosture;
+      effectivePermissionMode = mapped.permissionMode;
+    }
+
+    let compiledPermissions: ReturnType<typeof compileAntigravitySettingsPermissions>;
+    try {
+      compiledPermissions = compileAntigravitySettingsPermissions({
+        openrigHome: this.openrigHome,
+        seatRules,
+        homeDir: this.homeDir,
+      });
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+
+    let agentName = binding.antigravityAgentName?.trim() || paths.agentName;
+    if (!opts.preview) {
+      try {
+        if (!this.fs.exists(paths.hooksPath)) {
+          materializeAntigravityHooksJson({
+            targetHooksPath: paths.hooksPath,
+            nodeExecutable: this.nodeExecutable,
+            fsOps: this.fs,
+          });
+        }
+        const agent = materializeAntigravitySeatAgent({
+          paths,
+          inheritMcp,
+          homeDir: this.homeDir,
+          fsOps: this.fs,
+        });
+        agentName = binding.antigravityAgentName?.trim() || agent.agentName;
+      } catch (error) {
+        return {
+          ok: false,
+          error: `antigravity restart: failed to materialize per-seat --agent definition: ${(error as Error).message}`,
+        };
+      }
+    }
+
+    const prepared = await this.launcher.prepareLaunchCommand({
+      sessionName: binding.tmuxSession,
+      cwd: binding.cwd,
+      seatRoot: paths.seatRoot,
+      agentName,
+      model: binding.model,
+      effort: binding.effort,
+      launchPosture: effectivePosture,
+      permissionMode: effectivePermissionMode,
+      permissions: compiledPermissions,
+      launchWrapper: binding.launchWrapper,
+      nodeId: binding.nodeId,
+      generation: binding.launchGeneration,
+      conversationId: opts.conversationId,
+      preview: opts.preview,
+    });
+    if (!prepared.ok) return { ok: false, error: prepared.message };
+
+    return {
+      ok: true,
+      command: prepared.command,
+      core: prepared.core,
+      agentName,
+      settingsPath: prepared.settingsPath,
+      appliedLaunch: prepared.appliedLaunch,
+      warnings: prepared.warnings,
+    };
+  }
+
+  async sendRestartCommand(
+    binding: NodeBinding,
+    command: string,
+    opts: { conversationId: string; appliedLaunch: AppliedLaunchObservation; warnings?: string[] },
+  ): Promise<HarnessLaunchResult> {
+    if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound" };
+    const outcome = await this.launcher.sendLaunchCommand(
+      {
+        sessionName: binding.tmuxSession,
+        cwd: binding.cwd,
+        nodeId: binding.nodeId,
+        generation: binding.launchGeneration,
+        conversationId: opts.conversationId,
+      },
+      command,
+      opts.appliedLaunch,
+      opts.warnings ?? [],
+    );
+    return this.mapRestartOutcome(outcome, opts.conversationId);
+  }
+
+  async verifyRestartInPane(
+    binding: NodeBinding,
+    opts: { conversationId: string; appliedLaunch: AppliedLaunchObservation; warnings?: string[] },
+  ): Promise<HarnessLaunchResult> {
+    if (!binding.tmuxSession) return { ok: false, error: "No tmux session bound" };
+    const outcome = await this.launcher.verifyRestartReady(
+      {
+        sessionName: binding.tmuxSession,
+        cwd: binding.cwd,
+        nodeId: binding.nodeId,
+        generation: binding.launchGeneration,
+        conversationId: opts.conversationId,
+      },
+      opts.appliedLaunch,
+      opts.warnings ?? [],
+    );
+    return this.mapRestartOutcome(outcome, opts.conversationId);
+  }
+
+  private mapRestartOutcome(outcome: AntigravityLaunchOutcome, expectedConversationId: string): HarnessLaunchResult {
+    if (!outcome.ok) {
+      if (outcome.reason === "send_failed") {
+        return { ok: false, error: outcome.message };
+      }
+      return {
+        ok: false,
+        error: `antigravity restart failed: ${outcome.message}`,
+        recovery: "attention_required",
+        ...(outcome.evidence ? { evidence: outcome.evidence } : {}),
+        ...(outcome.appliedLaunch ? { appliedLaunch: outcome.appliedLaunch } : {}),
+        ...(outcome.warnings ? { warnings: outcome.warnings } : {}),
+        ...(outcome.reason === "login_required" || outcome.reason === "trust_gate" ? { gate: outcome.reason } : {}),
+      };
+    }
+    if (outcome.conversationId !== expectedConversationId) {
+      return {
+        ok: false,
+        recovery: "attention_required",
+        error: "antigravity restart: agy is ready but reported a different conversation UUID",
+        appliedLaunch: outcome.appliedLaunch,
+        ...(outcome.warnings ? { warnings: outcome.warnings } : {}),
+      };
+    }
+    const tokenValidation = validateResumeToken(this.runtime, outcome.conversationId);
+    if (!tokenValidation.ok) {
+      return {
+        ok: false,
+        error: `antigravity restart: reported malformed conversation UUID (${tokenValidation.error})`,
+      };
+    }
+    return {
+      ok: true,
+      resumeToken: tokenValidation.token,
+      resumeType: ANTIGRAVITY_RESUME_TYPE,
+      appliedLaunch: outcome.appliedLaunch,
+      ...(outcome.warnings ? { warnings: outcome.warnings } : {}),
+    };
   }
 }

@@ -112,7 +112,7 @@ export interface RungDeclaration {
  *  never inherits its predecessor's rung authority. */
 export interface AdapterRungInventory {
   adapterId: string;
-  runtime: "claude-code" | "codex" | "pi" | "omp" | "omp-tui" | "tmux-generic" | "community-harness" | "community-runner";
+  runtime: "claude-code" | "codex" | "pi" | "omp" | "omp-tui" | "antigravity" | "tmux-generic" | "community-harness" | "community-runner";
   rungs: RungDeclaration[];
   /** A plain community preset's recorded `activity_hooks`, sorted: the hook events its own script posts. Part of the
    *  inventory's identity, so a seat re-declares when its recorded declaration changes. */
@@ -263,6 +263,20 @@ export const OMP_ACTIVITY_RUNG_INVENTORY: AdapterRungInventory = {
   rungs: RUNNER_ACTIVITY_RUNGS,
 };
 
+/** Antigravity (agy): statusLine self-report above durable lifecycle hooks and live
+ *  prompt-card chrome, with positive-only window-sampling so quiet screens never falsely
+ *  read idle or demote lifecycle hooks. */
+export const ANTIGRAVITY_ACTIVITY_RUNG_INVENTORY: AdapterRungInventory = {
+  adapterId: "antigravity-runtime-adapter",
+  runtime: "antigravity",
+  rungs: [
+    { rung: "self-report", lifecycleCoverage: "full", initialTrust: "authoritative" },
+    { rung: "lifecycle-hooks", lifecycleCoverage: "full", initialTrust: "authoritative", durableBoundaries: true },
+    { rung: "needs-input-chrome", lifecycleCoverage: "full", initialTrust: "authoritative" },
+    { rung: "window-sampling", lifecycleCoverage: "partial", initialTrust: "positive-only" },
+  ],
+};
+
 /** A community app whose preset declared `runner: true` at its launch: its runner posts turn boundaries as Pi's does,
  *  so those hooks decide. Only a session recorded as launched for a runner gets it; any other community seat keeps
  *  the sampling-only inventory above. */
@@ -304,6 +318,7 @@ export function runtimeRungInventory(runtime: string | null, communityHarness?: 
   if (runtime === "pi") return PI_ACTIVITY_RUNG_INVENTORY;
   if (runtime === "omp") return OMP_ACTIVITY_RUNG_INVENTORY;
   if (runtime === "omp-tui") return { ...OMP_ACTIVITY_RUNG_INVENTORY, runtime, adapterId: "omp-tui-runtime-adapter" };
+  if (runtime === "antigravity") return ANTIGRAVITY_ACTIVITY_RUNG_INVENTORY;
   // A runner reports for itself, so its recorded hook declaration is ignored.
   if (communityHarnessOf(communityHarness, runtime)) {
     if (communityRunner === true) return COMMUNITY_RUNNER_RUNG_INVENTORY;

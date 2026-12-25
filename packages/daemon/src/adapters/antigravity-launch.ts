@@ -617,16 +617,27 @@ export class AntigravitySeatLauncher {
     }
   }
 
-  async launch(request: AntigravityLaunchRequest): Promise<AntigravityLaunchOutcome> {
+  async prepareLaunchCommand(
+    request: AntigravityLaunchRequest & { preview?: boolean },
+  ): Promise<
+    | {
+        ok: true;
+        command: string;
+        core: string;
+        settingsPath: string;
+        appliedLaunch: AppliedLaunchObservation;
+        warnings: string[];
+      }
+    | { ok: false; message: string }
+  > {
     const { sessionName } = request;
     if (request.launchWrapper?.length && !this.deps.seatLaunchEnvironment) {
-      return { ok: false, reason: "send_failed", message: "launch_wrapper support unavailable; no agent started." };
+      return { ok: false, message: "launch_wrapper support unavailable; no agent started." };
     }
     const agentName = request.agentName?.trim();
     if (!agentName) {
       return {
         ok: false,
-        reason: "send_failed",
         message: "Antigravity managed launch requires a per-seat --agent name.",
       };
     }
@@ -635,27 +646,28 @@ export class AntigravitySeatLauncher {
     const seatRoot = request.seatRoot ?? fallbackPaths.seatRoot;
     const settingsPath = nodePath.join(seatRoot, "settings.json");
     const sidecarPath = this.sidecarPath(sessionName);
-    try {
-      const settings = buildAntigravitySettingsJson(
-        {
-          cwd: request.cwd,
-          collectorScriptPath: this.deps.collectorScriptPath,
-          sidecarPath,
-          nodeExecutable: this.deps.nodeExecutable,
-          permissionMode: request.permissionMode,
-          permissions: request.permissions,
-          openrigHome: this.deps.openrigHome,
-          homeDir: this.deps.homeDir,
-        },
-        this.fs.realpath,
-      );
-      writeSafeAntigravitySeatFile(seatRoot, settingsPath, `${JSON.stringify(settings, null, 2)}\n`, this.fs);
-    } catch (error) {
-      return {
-        ok: false,
-        reason: "send_failed",
-        message: `Antigravity launch refused: could not safely write per-seat settings.json (${(error as Error).message}).`,
-      };
+    if (!request.preview) {
+      try {
+        const settings = buildAntigravitySettingsJson(
+          {
+            cwd: request.cwd,
+            collectorScriptPath: this.deps.collectorScriptPath,
+            sidecarPath,
+            nodeExecutable: this.deps.nodeExecutable,
+            permissionMode: request.permissionMode,
+            permissions: request.permissions,
+            openrigHome: this.deps.openrigHome,
+            homeDir: this.deps.homeDir,
+          },
+          this.fs.realpath,
+        );
+        writeSafeAntigravitySeatFile(seatRoot, settingsPath, `${JSON.stringify(settings, null, 2)}\n`, this.fs);
+      } catch (error) {
+        return {
+          ok: false,
+          message: `Antigravity launch refused: could not safely write per-seat settings.json (${(error as Error).message}).`,
+        };
+      }
     }
 
     let agyCommand = "agy";
@@ -680,7 +692,7 @@ export class AntigravitySeatLauncher {
     });
 
     let command = built.command;
-    if (this.deps.seatLaunchEnvironment) {
+    if (!request.preview && this.deps.seatLaunchEnvironment) {
       try {
         command = await this.deps.seatLaunchEnvironment.command(sessionName, built.command, {
           cwd: request.cwd,
@@ -692,20 +704,35 @@ export class AntigravitySeatLauncher {
       } catch {
         return {
           ok: false,
-          reason: "send_failed",
           message: "Antigravity launch environment unavailable; no agent started.",
         };
       }
     }
 
-    const idle = await paneDescendants(this.tmux, sessionName, this.processLister());
+    return {
+      ok: true,
+      command,
+      core: built.command,
+      settingsPath,
+      appliedLaunch: built.appliedLaunch,
+      warnings: built.warnings,
+    };
+  }
+
+  async sendLaunchCommand(
+    request: AntigravityLaunchRequest,
+    command: string,
+    appliedLaunch: AppliedLaunchObservation,
+    warnings: string[] = [],
+  ): Promise<AntigravityLaunchOutcome> {
+    const idle = await paneDescendants(this.tmux, request.sessionName, this.processLister());
     const beforeInput = request.beforeNativeDispatch;
     if (beforeInput && !beforeInput()) {
       return { ok: false, reason: "send_failed", message: "Antigravity launch selection changed before dispatch." };
     }
 
     const sent = await this.tmux.sendShellCommand(
-      sessionName,
+      request.sessionName,
       command,
       beforeInput ? () => { if (!beforeInput()) throw new Error("Antigravity launch selection changed before input"); } : undefined,
       { execInScript: true },
@@ -714,7 +741,23 @@ export class AntigravitySeatLauncher {
       return { ok: false, reason: "send_failed", message: `Failed to send Antigravity launch command: ${sent.message}` };
     }
 
-    return this.waitForReady(request, built.appliedLaunch, built.warnings, idle);
+    return this.waitForReady(request, appliedLaunch, warnings, idle);
+  }
+
+  async verifyRestartReady(
+    request: AntigravityLaunchRequest,
+    appliedLaunch: AppliedLaunchObservation,
+    warnings: string[] = [],
+  ): Promise<AntigravityLaunchOutcome> {
+    return this.waitForReady(request, appliedLaunch, warnings, null);
+  }
+
+  async launch(request: AntigravityLaunchRequest): Promise<AntigravityLaunchOutcome> {
+    const prepared = await this.prepareLaunchCommand(request);
+    if (!prepared.ok) {
+      return { ok: false, reason: "send_failed", message: prepared.message };
+    }
+    return this.sendLaunchCommand(request, prepared.command, prepared.appliedLaunch, prepared.warnings);
   }
 
   private async waitForReady(

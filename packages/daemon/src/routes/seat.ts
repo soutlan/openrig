@@ -9,6 +9,7 @@ import type { DiscoveryRepository } from "../domain/discovery-repository.js";
 import type { EventBus } from "../domain/event-bus.js";
 import type { TmuxAdapter } from "../adapters/tmux.js";
 import { observeClaudePaneStartedAt } from "../domain/native-process-lineage.js";
+import { observeAntigravityPaneStartedAt } from "../adapters/antigravity-launch.js";
 import { SeatStatusService } from "../domain/seat-status-service.js";
 import { SeatHandoverService } from "../domain/seat-handover-service.js";
 import { SeatRuntimeSwitchService, askedPlace, runtimeSwitchSummary, type RuntimeSwitchWaiting } from "../domain/seat-runtime-switch-service.js";
@@ -320,8 +321,9 @@ function handoverDeps(c: Context): ConstructorParameters<typeof SeatHandoverServ
     // B2 — discovered-mode resume-token capture derive-helper deps.
     contextUsageStore: (c.get("contextUsageStore" as never) as import("../domain/resume-token-capture.js").ResumeTokenCaptureDeps["contextUsageStore"]) ?? undefined,
     resumeTokenCapturer: (c.get("resumeMetadataRefresher" as never) as import("../domain/resume-token-capture.js").ResumeTokenCaptureDeps["resumeTokenCapturer"]) ?? undefined,
-    // #421 — the pane's current Claude process start time, so capture skips an older sidecar.
+    // #421 — the pane's current Claude/Antigravity process start time, so capture skips an older sidecar.
     claudeProcessStartedAt: (sessionName: string) => observeClaudePaneStartedAt({ target: sessionName, tmux: c.get("tmuxAdapter" as never) as TmuxAdapter }),
+    antigravityProcessStartedAt: (sessionName: string) => observeAntigravityPaneStartedAt({ target: sessionName, tmux: c.get("tmuxAdapter" as never) as TmuxAdapter }),
     // Wire the predecessor-recap resolver so the successor boot packet fires
     // with a bounded from-record recap. Reuses the full ContextUsageStore from context (readAndNormalize
     // = claude transcript_path; the observed Codex record path) + a resume-token lookup for
@@ -605,8 +607,11 @@ export function seatLifecycleService(c: { get(key: never): unknown }): SeatLifec
     activityOracle: (c.get("seatActivityService" as never) as import("../domain/seat-activity-service.js").SeatActivityService | undefined) ?? undefined,
     transcripts: (() => {
       const store = c.get("contextUsageStore" as never) as ContextUsageStore | undefined;
-      return store ? { readSidecar: store.readSidecar.bind(store),
-        readCodexTranscriptPathForSession: store.readObservedCodexTranscriptPathForSession.bind(store) } : undefined;
+      return store ? {
+        readSidecar: store.readSidecar.bind(store),
+        getSidecarPath: store.getSidecarPath.bind(store),
+        readCodexTranscriptPathForSession: store.readObservedCodexTranscriptPathForSession.bind(store),
+      } : undefined;
     })(),
     piRecords: (c.get("currentModelReader" as never) as import("../domain/model-divergence/current-model-reader.js").CurrentModelReader | undefined) ?? undefined,
     humanRegistry: queueRepo ? () => queueRepo.humanRegistry() : undefined,

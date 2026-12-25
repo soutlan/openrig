@@ -82,7 +82,7 @@ interface NodeInventoryRead {
   model?: string | null;
   /** Configured launch effort and its provenance, served by the node inventory. */
   effort?: string | null;
-  effortSource?: "seat_choice" | "authored" | "runtime_default" | null;
+  effortSource?: "seat_choice" | "authored" | "runtime_default" | "observed" | null;
   lifecycleState: string;
   sessionStatus?: string | null;
   /** The seat's binding: `external_cli` is a seat joined with `rig attach`, run by an outside program. */

@@ -1163,12 +1163,12 @@ identity remains unverified; a version number alone cannot clear it.
     // A restart that ran answers 200 with its outcome; only a verified replacement exits 0. Likewise
     // --verify answers 200 with its outcome, and only `moved` exits 0.
     // A Claude seat's restart (#3766) succeeds as restarted, or as nothing_to_change when it didn't need one.
-    const restartOk = res.data["runtime"] === "claude-code"
+    const restartOk = res.data["runtime"] === "claude-code" || res.data["runtime"] === "antigravity"
       ? res.data["outcome"] === "restarted" || res.data["outcome"] === "nothing_to_change"
       : res.data["outcome"] === "restarted_account_unverified";
     const restartFailed = res.status < 400 && (
       (path === "restart" && !restartOk)
-      || (path === "restart-verify" && (res.data["runtime"] === "claude-code"
+      || (path === "restart-verify" && (res.data["runtime"] === "claude-code" || res.data["runtime"] === "antigravity"
         ? !(res.data["cutover"] as { state?: string } | undefined)?.state?.startsWith("verified") || (res.data["conversation"] as { state?: string } | undefined)?.state === "unproven"
         : res.data["outcome"] !== "moved")));
     if (opts.json) {
@@ -1891,7 +1891,7 @@ resume/successor launch reads it at call time. Examples:
   cmd
     .command("set-runtime")
     .argument("<seat>", "Canonical session name or logical seat ref")
-    .option("--runtime <runtime>", "codex, claude-code, pi, omp, omp-tui, or an installed community harness (rig community-harness list)")
+    .option("--runtime <runtime>", "codex, claude-code, pi, omp, omp-tui, antigravity, or an installed community harness (rig community-harness list)")
     .option("--reason <text>", "Why the seat moves; recorded with the switch")
     .option("--model <id>", "Target model; otherwise the seat's agent spec for the target, else the target's default")
     .option("--effort <level>", "Target effort, the target runtime's own level (not translated)")
@@ -2486,6 +2486,7 @@ Examples:
       if (opts.verify) {
         await runLifecycleVerb("restart-verify", seat, { expectAccount: opts.expectAccount }, opts, (data) => {
           if (data["runtime"] === "claude-code") { printClaudeRestartVerify(data); return; }
+          if (data["runtime"] === "antigravity") { printAntigravityRestartVerify(data); return; }
           console.log(`${String(data["outcome"])}: ${String(data["message"])}`);
           const turn = data["toolTurn"] as { completed: number; errors: number; state: string };
           console.log(`Tool turn since the restart: ${turn.state}, ${turn.completed} completed, ${turn.errors} errors.`);
@@ -2936,6 +2937,7 @@ function restartProcessLimitsLine(data: Record<string, unknown>): string | null 
 
 function printRestartReport(data: Record<string, unknown>): void {
   if (data["runtime"] === "claude-code") { printClaudeRestartReport(data); return; }
+  if (data["runtime"] === "antigravity") { printAntigravityRestartReport(data); return; }
   const seat = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
   console.log(`${data["outcome"] ? String(data["outcome"]) : "preview"}: ${seat?.logicalId}@${seat?.rigName} (${String(data["sessionName"])}, pane ${String(data["pane"])}, ${String(data["paneShape"])}).`);
   console.log(String(data["message"]));
@@ -3029,4 +3031,34 @@ function printClaudeRestartVerify(data: Record<string, unknown>): void {
   }
   const versions = data["versions"] as { target: string | null; observedAfter: { executable: string | null; sameAsTarget: boolean | null } };
   console.log(`Target version: ${versions.target ?? "unknown"}; the replacement runs ${versions.observedAfter.executable ?? "an executable that couldn't be read"}${versions.observedAfter.sameAsTarget === true ? " (the target)" : versions.observedAfter.sameAsTarget === false ? " (not the target)" : ""}.`);
+}
+
+function printAntigravityRestartReport(data: Record<string, unknown>): void {
+  const seat = data["seat"] as { logicalId?: string; rigName?: string } | undefined;
+  console.log(`${data["outcome"] ? String(data["outcome"]) : "plan"}: ${seat?.logicalId}@${seat?.rigName} (${String(data["sessionName"])}, pane ${String(data["pane"])}, ${String(data["paneShape"])}).`);
+  console.log(String(data["message"]));
+  const proc = data["process"] as { pid: number; startedAt: string | null };
+  console.log(`Running Antigravity: process ${proc.pid}${proc.startedAt ? `, started ${proc.startedAt}` : ""}.`);
+  const conv = data["conversation"] as { requested: string; observed?: string | null };
+  console.log(`Conversation: ${conv.requested}${conv.observed ? ` (observed ${conv.observed})` : ""}.`);
+  const launch = data["launch"] as { cwd: string; agentName: string; model: string | null; effort: string | null; permissionMode: string | null; launchPosture: string | null };
+  console.log(`Launch: cwd ${launch.cwd}; agent ${launch.agentName}; model ${launch.model ?? "(default)"}; effort ${launch.effort ?? "(default)"}; posture ${launch.permissionMode ?? launch.launchPosture ?? "(default)"}.`);
+  const activity = data["activity"] as { state: string; detail: string };
+  console.log(`Activity: ${activity.state}. ${activity.detail}`);
+  const paneCheck = data["paneCheck"] as { state: string; reason: string } | undefined;
+  if (paneCheck) console.log(`Pane check: ${paneCheck.state} (${paneCheck.reason}).`);
+  const stop = data["stop"] as { path: string; detail: string } | undefined;
+  if (stop) console.log(`Stop: ${stop.path === "forced" ? "forced" : "graceful"}. ${stop.detail}`);
+  const held = data["paneHeld"] as { detail: string } | undefined;
+  if (held) console.log(`Pane held (remain-on-exit on): ${held.detail}`);
+  if (data["remainingStep"]) console.log(`Remaining step: ${String(data["remainingStep"])}`);
+  if (data["recoveryCommand"]) console.log(`Recovery command: ${String(data["recoveryCommand"])}`);
+}
+
+function printAntigravityRestartVerify(data: Record<string, unknown>): void {
+  console.log(String(data["message"]));
+  const cutover = data["cutover"] as { state: string; detail: string };
+  console.log(`Cutover: ${cutover.state}. ${cutover.detail}`);
+  const conversation = data["conversation"] as { state: string; detail: string };
+  console.log(`Conversation: ${conversation.state}. ${conversation.detail}`);
 }

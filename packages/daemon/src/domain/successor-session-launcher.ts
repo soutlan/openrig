@@ -64,6 +64,8 @@ export interface SuccessorNode {
   claudeAutoMode?: import("./claude-auto-mode.js").ClaudeAutoModeChoice;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
+  antigravityPermissions?: import("./antigravity-permissions.js").AntigravityPermissionRules;
+  antigravityMcp?: import("./antigravity-permissions.js").AntigravityMcp;
   permissionMode?: string;
   /** The member's permission-policy reference (nodes.permission_policy): SEAT_FOLDER_ENV_NAMES includes
    *  OPENRIG_PERMISSION_POLICY, so omitting it here clears the override on handover instead of carrying it over.
@@ -277,8 +279,8 @@ export class SuccessorSessionLauncher {
       ...(input.node.runtime ? this.runtimeSessionEnv[input.node.runtime] : undefined),
       ...seatEnvLaunchVars(declaredEnv),
       ...(input.node.seatProjectDir ? { [SEAT_PROJECT_DIR_ENV]: input.node.seatProjectDir } : {}),
-      // Selected Claude and Codex plugin hooks use this interpreter, as at launch (node-launcher.ts).
-      ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
+      // Selected Claude, Codex, and Antigravity hooks use this interpreter, as at launch (node-launcher.ts).
+      ...((input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code")) || input.node.runtime === "antigravity" ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
       // #3328: the folder the respawned pane starts in (its -c below), for every seat; it replaces the session's copy.
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration ?? undefined,
@@ -517,7 +519,7 @@ export class SuccessorSessionLauncher {
       ...(input.node.runtime ? this.runtimeSessionEnv[input.node.runtime] : undefined),
       ...seatEnvLaunchVars(input.node.seatEnv ?? {}),
       ...(input.node.seatProjectDir ? { [SEAT_PROJECT_DIR_ENV]: input.node.seatProjectDir } : {}),
-      ...(input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code") ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
+      ...((input.node.seatProjectDir && (input.node.runtime === "codex" || input.node.runtime === "claude-code")) || input.node.runtime === "antigravity" ? { [SEAT_NODE_ENV]: durableNodeExecutable() } : {}),
       ...launchDirEnv(input.node.cwd),
       OPENRIG_OCCUPANT_GENERATION: input.occupantGeneration,
       // Same reasoning as createSuccessor: omitting it here would let a runtime switch copy the
@@ -840,6 +842,8 @@ function successorBinding(node: SuccessorNode, tmuxSession: string, tmuxPane: st
       claudeAutoMode: node.claudeAutoMode,
       claudeMcp: node.runtime === "claude-code" ? node.claudeMcp : undefined,
       codexPermissions: node.codexPermissions,
+      ...(node.runtime === "antigravity" && node.antigravityPermissions ? { antigravityPermissions: node.antigravityPermissions } : {}),
+      ...(node.runtime === "antigravity" && node.antigravityMcp ? { antigravityMcp: node.antigravityMcp } : {}),
       // Seam B: continuity — the successor launches at the departing seat's posture.
       ...(node.launchPosture ? { launchPosture: node.launchPosture } : {}),
       ...(node.permissionMode ? { permissionMode: node.permissionMode } : {}),
