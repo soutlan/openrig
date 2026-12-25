@@ -19,6 +19,11 @@ import type { SeatStructuralActivityService, StructuralObservation } from "./sea
 import { DEFAULT_STRUCTURAL_STALE_MS } from "./seat-structural-activity-service.js";
 import { SettingsStore } from "./user-settings/settings-store.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
+import {
+  ANTIGRAVITY_STRUCTURAL_PROMPT_SOURCE,
+  antigravityStructuralPromptObservation,
+  shouldSupersedeAntigravityPermissionPrompt,
+} from "./antigravity-activity.js";
 
 /** Default polling cadence: 1Hz. The default silence window is 3s, so
  *  1Hz polling gives at-most ~1s freshness lag on the cached observation (a slower cadence from
@@ -239,7 +244,8 @@ export class SeatActivityService {
       let codexFrameProofAt: string | undefined;
       // A declared-hooks community seat reads its prompt from the same structural frame as Codex (below).
       const presetPrompt = seat?.inventory?.activityHooks !== undefined;
-      const frame = (seat?.inventory?.runtime === "codex" || presetPrompt) && this.structuralActivity
+      const agyPrompt = seat?.inventory?.runtime === "antigravity";
+      const frame = (seat?.inventory?.runtime === "codex" || presetPrompt || agyPrompt) && this.structuralActivity
         ? this.structuralActivity.getStructuralActivity(paneId) : null;
       if (seat?.inventory?.runtime === "codex" && this.structuralActivity) {
         const capturedAt = frame ? Date.parse(frame.observedAt) : NaN;
@@ -299,13 +305,16 @@ export class SeatActivityService {
       // A declared-hooks community seat reports the recognizer's dialog reading under its own source, on the same boundary
       // with its pane checked only where known (a plain preset has no verified native process); a frame showing no dialog
       // withdraws it. It decides only while it is also newer than the seat's latest hook (arbitrate).
-      if (seat && (seat.inventory?.runtime === "codex" || presetPrompt) && this.structuralActivity) {
-        const sourceId = presetPrompt ? PRESET_STRUCTURAL_PROMPT_SOURCE : CODEX_STRUCTURAL_PROMPT_SOURCE;
-        const prompt = frame && this.codexFrameQualifies(seat, frame.captureStartedAt, frame.pane, presetPrompt ? "if-known" : "required")
-          ? presetPrompt ? presetPromptObservation(frame) : codexPromptObservation(frame, paneId) : null;
+      if (seat && (seat.inventory?.runtime === "codex" || presetPrompt || agyPrompt) && this.structuralActivity) {
+        const sourceId = agyPrompt
+          ? ANTIGRAVITY_STRUCTURAL_PROMPT_SOURCE
+          : presetPrompt ? PRESET_STRUCTURAL_PROMPT_SOURCE : CODEX_STRUCTURAL_PROMPT_SOURCE;
+        const prompt = frame && this.codexFrameQualifies(seat, frame.captureStartedAt, frame.pane, presetPrompt || agyPrompt ? "if-known" : "required")
+          ? agyPrompt ? antigravityStructuralPromptObservation(frame)
+            : presetPrompt ? presetPromptObservation(frame) : codexPromptObservation(frame, paneId) : null;
         if (prompt) {
           seat.structuralPrompt = { freshMs: Date.parse(frame!.checkedAt ?? frame!.observedAt),
-            startedMs: Date.parse(frame!.captureStartedAt!), ...(frame!.pane ? { pane: frame!.pane } : {}) };
+            startedMs: Date.parse(frame!.captureStartedAt ?? frame!.observedAt), ...(frame!.pane ? { pane: frame!.pane } : {}) };
           this.reportEvidence({ seatNodeId, sessionName: paneId, rung: "needs-input-chrome", sourceId,
             seq, observedAt: prompt.observedAt, needsInput: prompt.needsInput });
         } else if (seat.sources.delete(sourceId)) {
@@ -327,9 +336,20 @@ export class SeatActivityService {
     seat.selfReportUnread = evd ? 0 : (seat.selfReportUnread ?? 0) + 1;
     // A report read from another file (the verified PID's own file after a name match, say) replaces the earlier file's:
     // its timestamps don't continue that file's, so an older one must still be admitted. One file's own order still holds.
-    if (evd && seat.sources.get(CLAUDE_SELF_REPORT_SOURCE)?.latest.sourceFile !== evd.sourceFile) seat.sources.delete(CLAUDE_SELF_REPORT_SOURCE);
-    if (evd) this.reportEvidence(evd);
-    else if (seat.selfReportUnread >= 2 && seat.sources.delete(CLAUDE_SELF_REPORT_SOURCE)) this.arbitrate(seat);
+    if (evd) {
+      for (const [id, entry] of seat.sources) {
+        if (entry.latest.rung === "self-report" && (id !== evd.sourceId || entry.latest.sourceFile !== evd.sourceFile)) {
+          seat.sources.delete(id);
+        }
+      }
+      this.reportEvidence(evd);
+    } else if (seat.selfReportUnread >= 2) {
+      let deleted = false;
+      for (const [id, entry] of seat.sources) {
+        if (entry.latest.rung === "self-report") { seat.sources.delete(id); deleted = true; }
+      }
+      if (deleted) this.arbitrate(seat);
+    }
   }
 
   /** Whether the seat's confirmed permission prompt is verified now: Claude's request is its prompt (another runtime that
@@ -633,6 +653,7 @@ export class SeatActivityService {
     // #2515: a new inventory is a new occupant boundary, so the copied prompt evidence from before it goes too.
     seat.sources.delete(CODEX_STRUCTURAL_PROMPT_SOURCE);
     seat.sources.delete(PRESET_STRUCTURAL_PROMPT_SOURCE);
+    seat.sources.delete(ANTIGRAVITY_STRUCTURAL_PROMPT_SOURCE);
     seat.structuralPrompt = undefined;
     seat.trust.clear();
     seat.hooksContradicted = false;
@@ -1149,11 +1170,12 @@ export class SeatActivityService {
     // capture started after the seat's latest hook: the next hook post outranks it at once.
     const prompt = seat.structuralPrompt;
     const presetPrompt = seat.inventory?.activityHooks !== undefined;
-    const latestHookAt = presetPrompt ? Date.parse(this.latestByRung(seat, "lifecycle-hooks")?.observedAt ?? "") : NaN;
+    const agyPrompt = seat.inventory?.runtime === "antigravity";
+    const latestHookAt = presetPrompt || agyPrompt ? Date.parse(this.latestByRung(seat, "lifecycle-hooks")?.observedAt ?? "") : NaN;
     if (prompt && (this.now().getTime() - prompt.freshMs >= DEFAULT_STRUCTURAL_STALE_MS || prompt.startedMs < seat.inventorySinceMs
-        || (prompt.pane ? !this.fromCodexOccupant(seat, prompt.pane, presetPrompt ? "if-known" : "required") : !presetPrompt)
+        || (prompt.pane ? !this.fromCodexOccupant(seat, prompt.pane, presetPrompt || agyPrompt ? "if-known" : "required") : !(presetPrompt || agyPrompt))
         || prompt.startedMs <= latestHookAt)) {
-      seat.sources.delete(presetPrompt ? PRESET_STRUCTURAL_PROMPT_SOURCE : CODEX_STRUCTURAL_PROMPT_SOURCE);
+      seat.sources.delete(agyPrompt ? ANTIGRAVITY_STRUCTURAL_PROMPT_SOURCE : presetPrompt ? PRESET_STRUCTURAL_PROMPT_SOURCE : CODEX_STRUCTURAL_PROMPT_SOURCE);
       seat.structuralPrompt = undefined;
     }
     const candidate = this.rawCandidate(seat);
@@ -1213,12 +1235,15 @@ export class SeatActivityService {
     // reads "waiting" at the limit's own menu, which isn't a person's question. After a restart the limit is held with no
     // hook evidence yet, so without this the menu read as needs-input. A limit that couldn't be read back (unread) leaves
     // the status in charge, so a real question isn't hidden.
+    const selfAuthoritative = this.rungTrust(seat, "self-report") === "authoritative";
+    const hookPermissionSuperseded = selfAuthoritative
+      && shouldSupersedeAntigravityPermissionPrompt(seat.inventory?.runtime, hooksEv, selfEv);
     const decider =
       chrome?.needsInput && this.rungTrust(seat, "needs-input-chrome") === "authoritative"
         ? chrome
-        : hooksEv?.needsInput && this.rungTrust(seat, "lifecycle-hooks") === "authoritative"
+        : hooksEv?.needsInput && this.rungTrust(seat, "lifecycle-hooks") === "authoritative" && !hookPermissionSuperseded
           ? hooksEv
-          : selfEv?.needsInput && this.rungTrust(seat, "self-report") === "authoritative" && !usageLimit
+          : selfEv?.needsInput && selfAuthoritative && !usageLimit
             ? selfEv
             : null;
     const confirmedCount = [...seat.permissions.values()].filter(p => p.confirmed).length;

@@ -234,6 +234,14 @@ function buildOpenRigPayload(providerPayload, env = process.env, now = () => new
     occurredAt: now().toISOString(),
     relayRoute: argv.includes("--from-plugin") ? "plugin" : "managed",
     ...limitResetField(runtime, hookEvent, subtype, providerPayload, now),
+    ...(runtime === "antigravity" && hookEvent === "Stop"
+      ? {
+          ...(typeof providerPayload.fullyIdle === "boolean" ? { fullyIdle: providerPayload.fullyIdle } : {}),
+          ...(firstString(providerPayload.terminationReason, providerPayload.termination_reason)
+            ? { terminationReason: firstString(providerPayload.terminationReason, providerPayload.termination_reason) }
+            : {}),
+        }
+      : {}),
     ...conversationFields(providerPayload, env),
     ...remoteControlFields(runtime, env),
     ...permissionModeField(runtime, providerPayload),

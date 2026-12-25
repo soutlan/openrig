@@ -53,6 +53,12 @@ import { terminatePaneInPlace } from "./pane-cutover.js";
 import { inspectStartupStagedText, settleOwnStartupPaste, STARTUP_SUBMIT_CAPTURE_LINES, STARTUP_SUBMIT_RETRIES, waitForClaudeInputBox } from "./startup-submission-evidence.js";
 import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarning, seatFolderEnvWarningIn } from "./seat-launch-environment.js";
 import { classifyPaneActivity, screenWithoutPromptSuggestion } from "./session-transport.js";
+import {
+  applyAntigravitySetPermissions,
+  mapAntigravityPermissionPolicy,
+  validateAntigravityPermissionMode,
+  type AntigravityPermissionMode,
+} from "./antigravity-permissions.js";
 
 /** A Claude successor's own switch steps, as allow rules for its launch: its identity read, this switch's confirmation as
  *  the handover words it, and the queue reads it makes when it takes over. They're OpenRig's steps, not the person's work,
@@ -225,7 +231,7 @@ const COSTS = [
   "OpenRig adds allow rules for a Claude successor's own switch steps (its identity read, the confirmation, its queue reads when it takes over), so in any permission mode they don't normally prompt. Two exceptions: the seat's own Claude deny and ask rules still come first (a matching deny rule blocks a step; a matching ask rule prompts, or under Claude's dontAsk mode denies it), and the confirmation gets no rule when the seat's name can't be written literally in one, so it follows the seat's permission mode: it can ask, or under dontAsk be denied. The read-only ones stay allowed in that Claude conversation until a fresh launch; its mode covers everything else.",
   "Messages sent to the seat while it switches are held, not typed; rig send says the seat is switching and until when, and they need sending again afterwards.",
   "A failed switch can leave the target runtime's prepared files (its seat storage and projections).",
-  "Single-pane seats support Codex, Claude Code, Pi, OMP RPC (omp) and the native OMP UI (omp-tui).",
+  "Single-pane seats support Antigravity (antigravity), Codex, Claude Code, Pi, OMP RPC (omp) and the native OMP UI (omp-tui).",
 ];
 
 const PI_ACCOUNT_COSTS = [
@@ -263,12 +269,15 @@ export class SeatRuntimeSwitchService {
   async setRuntime(input: SetRuntimeInput): Promise<SetRuntimeResult> {
     const refuse = (code: string, message: string, guidance?: string): RuntimeSwitchRefusal => ({ ok: false, code, message, ...(guidance ? { guidance } : {}) });
     // A built-in runtime, or a community harness whose installed preset defines it. Anything else is a typo, not a target.
-    if (input.runtime !== "codex" && input.runtime !== "claude-code" && input.runtime !== "pi" && input.runtime !== "omp" && input.runtime !== "omp-tui" && !isCommunityHarnessRuntime(input.runtime)) {
-      return refuse("invalid_runtime_settings", "Choose --runtime codex, --runtime claude-code, --runtime pi, --runtime omp, --runtime omp-tui, or the name of an installed community harness (rig community-harness list).");
+    if (input.runtime !== "codex" && input.runtime !== "claude-code" && input.runtime !== "pi" && input.runtime !== "omp" && input.runtime !== "omp-tui" && input.runtime !== "antigravity" && !isCommunityHarnessRuntime(input.runtime)) {
+      return refuse("invalid_runtime_settings", "Choose --runtime codex, --runtime claude-code, --runtime pi, --runtime omp, --runtime omp-tui, --runtime antigravity, or the name of an installed community harness (rig community-harness list).");
     }
     const target: SwitchRuntime = input.runtime;
     if ((target === "omp" || target === "omp-tui") && (input.accountHome !== undefined || input.accountToken !== undefined || input.clearAccountHome)) {
       return refuse("invalid_runtime_settings", "OMP uses its isolated seat home and provider credentials; account-home switching is not supported.");
+    }
+    if (target === "antigravity" && (input.accountHome !== undefined || input.accountToken !== undefined || input.clearAccountHome)) {
+      return refuse("invalid_runtime_settings", "Antigravity shares the operator's real $HOME OAuth state; account-home switching is not supported.");
     }
     if (input.clearAccountHome !== undefined && typeof input.clearAccountHome !== "boolean") return refuse("invalid_runtime_settings", "clearAccountHome must be true or false.");
     if (input.clearAccountHome && (input.accountHome !== undefined || input.accountToken !== undefined)) return refuse("invalid_runtime_settings", "Choose either an account home/token or clearAccountHome, not both.");
@@ -328,8 +337,8 @@ export class SeatRuntimeSwitchService {
     const sourceRuntime: string = node.runtime ?? "";
     const sourceIsCommunity = !!sourceRuntime && isCommunityHarnessRuntime(sourceRuntime)
       && communityHarnessOf(seatCommunityHarnessSelect(db, node.id), sourceRuntime) !== null;
-    if (!sourceIsCommunity && sourceRuntime !== "codex" && sourceRuntime !== "claude-code" && sourceRuntime !== "pi" && sourceRuntime !== "omp" && sourceRuntime !== "omp-tui") {
-      return refuse("runtime_switch_unsupported", `${seatRef} runs ${node.runtime ?? "an unknown runtime"}; only Codex, Claude Code, Pi, OMP and community-harness seats can change runtime.`);
+    if (!sourceIsCommunity && sourceRuntime !== "codex" && sourceRuntime !== "claude-code" && sourceRuntime !== "pi" && sourceRuntime !== "omp" && sourceRuntime !== "omp-tui" && sourceRuntime !== "antigravity") {
+      return refuse("runtime_switch_unsupported", `${seatRef} runs ${node.runtime ?? "an unknown runtime"}; only Codex, Claude Code, Pi, OMP and community-harness seats can change runtime (plus Antigravity).`);
     }
     if (node.runtime === "pi" && target === "claude-code") {
       try {
@@ -396,12 +405,17 @@ export class SeatRuntimeSwitchService {
     // another runtime.
     const permissions = new NativePermissionStore(db);
     let selection: ProvenancedPermissionSelection | null = null;
+    let antigravityPermissionMode: AntigravityPermissionMode | "inherit" | null = null;
     let sourceSelection: StoredNativePermissionSelection | null = null;
     let kept = false;
     try {
       sourceSelection = permissions.read(node.id);
       const mode = explicit.permissionMode;
-      if (mode === undefined && node.runtime === target && sourceSelection?.runtime === target) {
+      if (target === "antigravity") {
+        if (mode !== undefined) {
+          antigravityPermissionMode = mode === "inherit" ? "inherit" : validateAntigravityPermissionMode(mode, "permissionMode");
+        }
+      } else if (mode === undefined && node.runtime === target && sourceSelection?.runtime === target) {
         selection = sourceSelection;
         kept = true;
       } else if (mode !== undefined && mode !== "inherit") {
@@ -431,7 +445,9 @@ export class SeatRuntimeSwitchService {
       ...(input.accountHome !== undefined ? { accountHome: input.accountHome } : {}),
       ...(input.accountToken ? { accountToken: input.accountToken } : {}),
       settings: materials.settings,
-      permission: selection ? { mode: selection.mode, source: kept ? "kept" : "explicit", ...(isNewTeamAutoDefault(selection) ? { automaticDefault: true } : {}) } : { mode: "inherit", source: "member_or_rig_policy" },
+      permission: target === "antigravity" && antigravityPermissionMode && antigravityPermissionMode !== "inherit"
+        ? { mode: antigravityPermissionMode, source: "explicit" }
+        : selection ? { mode: selection.mode, source: kept ? "kept" : "explicit", ...(isNewTeamAutoDefault(selection) ? { automaticDefault: true } : {}) } : { mode: "inherit", source: "member_or_rig_policy" },
       dropped,
       costs: target === "pi" && node.runtime === "pi" ? PI_ACCOUNT_COSTS : COSTS,
       notRun: materials.notRun.map((command) => `startup slash command not run by a switch: ${command}`),
@@ -451,7 +467,7 @@ export class SeatRuntimeSwitchService {
       return { ok: true, dryRun: true, changed: true, ...plan, ...(permissionCheck ? { permissionCheck } : {}) };
     }
     return this.execute({ input: { ...input, reason }, node, seatRef, sessionName: sessionName!, predecessorPane: binding!.tmuxPane!,
-      predecessorGeneration: predecessorGeneration!, target, materials, selection, plan, accountBinding, changesPiRuntime });
+      predecessorGeneration: predecessorGeneration!, target, materials, selection, antigravityPermissionMode, plan, accountBinding, changesPiRuntime });
   }
 
   private launchPermission(node: Pick<Node, "id" | "rigId">, target: SwitchRuntime, override: ReturnType<NativePermissionStore["launchOverride"]>) {
@@ -460,7 +476,7 @@ export class SeatRuntimeSwitchService {
     const posture = override.launchPosture ?? policyPosture;
     // Codex has no auto mode; it launches at the floor, as its permission resolution says.
     const launchPosture = posture === "auto" && target === "codex" ? "floor" : posture;
-    const permissionMode = override.permissionMode ?? (posture === "auto" && target === "claude-code" ? "auto" : undefined);
+    const permissionMode = override.permissionMode ?? (posture === "auto" && (target === "claude-code" || target === "antigravity") ? "auto" : undefined);
     return { launchPosture, permissionMode };
   }
 
@@ -517,7 +533,7 @@ export class SeatRuntimeSwitchService {
   private async execute(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; seatRef: string; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: ProvenancedPermissionSelection | null; plan: RuntimeSwitchPlan;
+    selection: ProvenancedPermissionSelection | null; antigravityPermissionMode: AntigravityPermissionMode | "inherit" | null; plan: RuntimeSwitchPlan;
     accountBinding: { accountHome?: string | null; accountToken?: ClaudeSeatTokenRef | null }; changesPiRuntime: boolean;
   }): Promise<SetRuntimeResult> {
     const { db, rigRepo, sessionRegistry, tmuxAdapter: tmux } = this.deps;
@@ -580,7 +596,12 @@ export class SeatRuntimeSwitchService {
     };
 
     // 1. The successor, on the target runtime, beside the predecessor.
-    const { launchPosture, permissionMode } = this.launchPermission(node, target, override);
+    const agyMapped = target === "antigravity" && ctx.antigravityPermissionMode && ctx.antigravityPermissionMode !== "inherit"
+      ? mapAntigravityPermissionPolicy({ explicitMode: ctx.antigravityPermissionMode })
+      : null;
+    const { launchPosture, permissionMode } = agyMapped
+      ? { launchPosture: agyMapped.launchPosture, permissionMode: agyMapped.permissionMode }
+      : this.launchPermission(node, target, override);
     const targetNode = { id: node.id, runtime: target };
     const corePluginDir = seatCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
     const codexCorePluginDir = seatCodexCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
@@ -619,6 +640,8 @@ export class SeatRuntimeSwitchService {
         ...(override.claudeNativeDefault && target === "claude-code" ? { claudeNativeDefault: true } : {}),
         automaticPermissionFallback: override.automaticPermissionFallback,
         ...(override.codexPermissions ? { codexPermissions: override.codexPermissions } : {}),
+        ...(override.antigravityPermissions ? { antigravityPermissions: override.antigravityPermissions } : {}),
+        ...(override.antigravityMcp ? { antigravityMcp: override.antigravityMcp } : {}),
         nonInterruptive: rigRepo.getRigNonInterruptive(node.rigId), launchPosture, ...(permissionMode ? { permissionMode } : {}),
         seatEnv: withPluginDirs({ ...rigRepo.getEffectiveSeatEnv(node.id, changesPiRuntime || ctx.input.accountHome === undefined),
           ...(ctx.input.accountHome !== undefined && target in RUNTIME_HOME_VAR ? { [RUNTIME_HOME_VAR[target as keyof typeof RUNTIME_HOME_VAR]]: ctx.input.accountHome } : {}) }, [corePluginDir, target === "claude-code" ? materials.seatSkills.pluginDir : undefined]),
@@ -732,7 +755,7 @@ export class SeatRuntimeSwitchService {
         const staged = claudeSuccessor && inspectStartupStagedText(await this.readComposer(row.staging_session), packet, target) === "staged";
         // A successor stopped at a prompt (a permission dialog, or a question with choices) is named as that, with where it
         // waited, not only as a missing confirmation.
-        const read = screen && (target === "claude-code" || target === "codex") ? classifyPaneActivity(screen, { runtime: target }) : null;
+        const read = screen && (target === "claude-code" || target === "codex" || target === "antigravity") ? classifyPaneActivity(screen, { runtime: target }) : null;
         // That session belongs to this attempt: the switch retires it as it stops (and says so if it can't), so a retry's prompt
         // is answered in the retry's own session.
         const atPrompt = read?.reason === "permission_prompt" || read?.reason === "selection_prompt" ? ` Its screen showed a prompt when the switch stopped, in tmux session `
@@ -796,7 +819,7 @@ export class SeatRuntimeSwitchService {
   private commit(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: ProvenancedPermissionSelection | null; plan: RuntimeSwitchPlan;
+    selection: ProvenancedPermissionSelection | null; antigravityPermissionMode: AntigravityPermissionMode | "inherit" | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
     /** The successor binding's guidance destination, once its materials were prepared. */
     successorGuidance?: { claudeManagedBlockFile?: string; guidanceFile?: string | null };
@@ -837,7 +860,26 @@ export class SeatRuntimeSwitchService {
         .run(ctx.input.accountHome ?? null, ctx.input.accountHome !== undefined || node.accountHome || (target !== node.runtime && (target === "pi" || node.runtime === "pi" || target === "omp" || node.runtime === "omp" || target === "omp-tui" || node.runtime === "omp-tui")) ? 1 : 0,
           ctx.input.accountToken ? JSON.stringify(ctx.input.accountToken) : null, node.id);
       // A kept choice stays as the seat's record has it, with who chose it and why; an explicit one, or none, is written as before.
-      if (ctx.plan.permission.source !== "kept") new NativePermissionStore(db).write(node.id, ctx.selection, ctx.input.requestedBy?.trim() || ctx.sessionName, ctx.input.reason);
+      // Never write "antigravity" into SQLite node_permission_selections (CHECK constrains it to codex/claude-code);
+      // clear any source SQLite selection and persist Antigravity's mode into per-seat permissions.json in afterCommit.
+      if (ctx.plan.permission.source !== "kept") {
+        new NativePermissionStore(db).write(node.id, target === "antigravity" ? null : ctx.selection, ctx.input.requestedBy?.trim() || ctx.sessionName, ctx.input.reason);
+      }
+      if (target === "antigravity" && ctx.antigravityPermissionMode !== null) {
+        const agyMode = ctx.antigravityPermissionMode;
+        const rigName = rigRepo.getRig(node.rigId)?.rig.name ?? node.rigId;
+        afterCommit.push(() => {
+          applyAntigravitySetPermissions({
+            db,
+            eventBus,
+            seat: { nodeId: node.id, rigId: node.rigId, rigName, logicalId: node.logicalId, runtime: "antigravity" },
+            mode: agyMode,
+            actor: ctx.input.requestedBy?.trim() || ctx.sessionName,
+            reason: ctx.input.reason,
+            openrigHome: this.deps.openrigHome,
+          });
+        });
+      }
       // One explicit Codex choice: the switch's mode replaces the seat's envelope here, and the event says so. A kept mode isn't a
       // new choice, so it leaves any envelope alone, including one recorded while the successor waited to confirm.
       const replaced = target === "codex" && ctx.selection && ctx.plan.permission.source !== "kept" ? clearCodexMemberPermissions(db, node.id) : undefined;

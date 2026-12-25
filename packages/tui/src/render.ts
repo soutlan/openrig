@@ -185,7 +185,7 @@ const COMPACT_EFFORT: Record<string, string> = { high: "hi", medium: "med", xhig
 
 function tableEffort(
   effort: string | null | undefined,
-  source: "seat_choice" | "authored" | "runtime_default" | null | undefined,
+  source: "seat_choice" | "authored" | "runtime_default" | "observed" | null | undefined,
   width: number,
 ): string {
   const value = effort?.trim();
@@ -214,7 +214,7 @@ function effortRequestedText(report: SeatEffortRead | null): string {
  *  inventory (same resolver) fills in when the report was not read. */
 function effortSavedText(
   report: SeatEffortRead | null,
-  agent: { effort?: string | null; effortSource?: "seat_choice" | "authored" | "runtime_default" | null },
+  agent: { effort?: string | null; effortSource?: "seat_choice" | "authored" | "runtime_default" | "observed" | null },
 ): string {
   const saved = report?.ok === true ? report.saved : undefined;
   if (saved?.effective) {
@@ -229,6 +229,7 @@ function effortSavedText(
   if (agent.effort) {
     const source = agent.effortSource === "seat_choice" ? "seat choice"
       : agent.effortSource === "authored" ? "authored"
+      : agent.effortSource === "observed" ? "observed"
       : "source not reported";
     return `${agent.effort} (${source}; node inventory)`;
   }
@@ -265,7 +266,7 @@ function effortObservedText(report: SeatEffortRead | null): string {
 /** One wrapped row: the four values stay labelled and distinguishable. */
 function effortDetailText(
   report: SeatEffortRead | null,
-  agent: { effort?: string | null; effortSource?: "seat_choice" | "authored" | "runtime_default" | null },
+  agent: { effort?: string | null; effortSource?: "seat_choice" | "authored" | "runtime_default" | "observed" | null },
 ): string {
   const status = effortReportStatus(report);
   return `requested ${effortRequestedText(report)} · saved ${effortSavedText(report, agent)} · emitted ${effortEmittedText(report)} · observed ${effortObservedText(report)}${status ? ` · ${status}` : ""}`;

@@ -21,7 +21,7 @@ export interface AgentRow {
    *  null = no configured level (runtime default); never an observed guess. */
   effort?: string | null;
   /** Provenance for `effort`; `runtime_default` = no configured level is known. */
-  effortSource?: "seat_choice" | "authored" | "runtime_default" | null;
+  effortSource?: "seat_choice" | "authored" | "runtime_default" | "observed" | null;
   spec: string;
   profile?: string | null;
   specVersion?: string | null;

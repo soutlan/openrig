@@ -8,6 +8,15 @@ import { resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import { readClaudePermissionRules, validateClaudePermissionRules } from "./claude-permission-rules.js";
 import { applyAntigravitySetPermissions } from "./antigravity-permissions.js";
+import { observeAntigravityEffortReport } from "./antigravity-telemetry.js";
+import {
+  AntigravityInPlaceRestart,
+  type AntigravityRestartRefusal,
+  type AntigravityRestartReport,
+  type AntigravityRestartTarget,
+  type AntigravityRestartVerifyResult,
+  type InPlaceAntigravityLauncher,
+} from "../adapters/antigravity-restart-in-place.js";
 import { claudeAutoModeAdvisories, readClaudeAutoMode, validateClaudeAutoMode } from "./claude-auto-mode.js";
 import { clearCodexMemberPermissions, codexRigReach, codexRigReachWarning, readCodexMemberPermissions, validateCodexMemberPermissions, type CodexProfileObserver } from "./codex-member-permissions.js";
 import { seatRigReachPaths } from "./seat-launch-environment.js";
@@ -166,7 +175,11 @@ export interface SeatLifecycleDeps {
   hookBridge?: { retireArm(nodeId: string): void } | null;
   inPlaceRestartDaemonStartedAt?: Date;
   /** Where a session's native transcript is (the context-usage store); without it native effort is NOT VERIFIED. */
-  transcripts?: { readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null } } | { ok: false }; readCodexTranscriptPathForSession(threadId: string, sessionName: string): string | null | Promise<string | null> };
+  transcripts?: {
+    readSidecar(sessionName: string): { ok: true; data: { transcript_path?: string | null; session_id?: string | null; conversation_id?: string | null; session_name?: string | null; occupant_generation?: string | null; source?: string } } | { ok: false };
+    getSidecarPath?(sessionName: string): string;
+    readCodexTranscriptPathForSession(threadId: string, sessionName: string): string | null | Promise<string | null>;
+  };
   /** The identity-verified current Pi runner and its own session file; without it a Pi seat's launch and native effort are unknown. */
   piRecords?: Pick<CurrentModelReader, "currentPiRecord">;
   /** The registered people, read when a seat's permission answer owner is chosen; without it no owner can be chosen. */
@@ -225,6 +238,7 @@ export interface SeatRefusal {
     | "runtime_identity_unverified"
     | "not_codex"
     | "not_claude"
+    | "not_antigravity"
     | "typing_guard_enabled"
     | "missing_effort"
     | "invalid_effort"
@@ -267,10 +281,10 @@ export interface FleetRestartOptions {
   siblingReads?: ClaudeSiblingReads;
 }
 
-export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | ClaudeRestartReport | ClaudeRestartRefusal | SeatRefusal;
+export type RestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | ClaudeRestartReport | ClaudeRestartRefusal | AntigravityRestartReport | AntigravityRestartRefusal | SeatRefusal;
 /** The Codex restart's results only: what a caller that restarts Codex seats alone (the provider switch) gets. */
 export type CodexRestartInPlaceResult = InPlaceRestartReport | InPlaceRestartRefusal | SeatRefusal;
-export type VerifyRestartInPlaceResult = InPlaceVerifyResult | ClaudeRestartVerifyResult | SeatRefusal;
+export type VerifyRestartInPlaceResult = InPlaceVerifyResult | ClaudeRestartVerifyResult | AntigravityRestartVerifyResult | SeatRefusal;
 
 export interface SeatDescriptor {
   rigId: string;
@@ -951,8 +965,8 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi" && runtime !== "omp" && runtime !== "omp-tui") {
-      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${this.settingTargetLabel(input)}" runs ${runtime}; reasoning effort applies to claude-code, codex, pi, omp and omp-tui seats only.` };
+    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi" && runtime !== "omp" && runtime !== "omp-tui" && runtime !== "antigravity") {
+      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${this.settingTargetLabel(input)}" runs ${runtime}; reasoning effort applies to claude-code, codex, pi, omp, omp-tui and antigravity seats only.` };
     }
 
     const from = this.readEffort(seat.nodeId);
@@ -1127,8 +1141,8 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi" && runtime !== "omp" && runtime !== "omp-tui") {
-      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${seatRef}" runs ${runtime}; reasoning effort applies to claude-code, codex, pi, omp and omp-tui seats only.` };
+    if (runtime !== "claude-code" && runtime !== "codex" && runtime !== "pi" && runtime !== "omp" && runtime !== "omp-tui" && runtime !== "antigravity") {
+      return { ok: false, code: "effort_unsupported_runtime", message: `Seat "${seatRef}" runs ${runtime}; reasoning effort applies to claude-code, codex, pi, omp, omp-tui and antigravity seats only.` };
     }
     const saved = this.readEffort(seat.nodeId);
     if (!saved) {
@@ -1150,6 +1164,28 @@ export class SeatLifecycleService {
       observed = { state: "not_verified", detail: runtime === "omp-tui" ? "Use /effort in OMP to inspect or change this live session's level." : "OMP RPC does not report the effort applied to the live turn." };
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
+    } else if (runtime === "antigravity") {
+      ({ emitted, observed } = await observeAntigravityEffortReport({
+        nodeId: seat.nodeId,
+        sessionName: session.session_name,
+        target,
+        saved,
+        tmux: this.tmuxAdapter,
+        listProcesses: this.listProcesses,
+        transcripts: this.transcripts ?? undefined,
+        currentGeneration: () => this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid,
+        isContinuedByAdoption: (n, g) => this.sessionRegistry.isOccupantContinuedByAdoption(n, g),
+        currentResumeToken: () => this.sessionResumeToken(session.id),
+        snapshotState: () => JSON.stringify([
+          this.latestSession(seat.nodeId)?.id,
+          this.latestSession(seat.nodeId)?.session_name,
+          this.latestSession(seat.nodeId)?.status,
+          this.sessionResumeToken(session.id),
+          this.sessionRegistry.getBindingForNode(seat.nodeId),
+          this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid,
+          this.sessionRegistry.currentOccupantGenerationForSession(session.session_name),
+        ]),
+      }));
     } else {
       const originalBinding = JSON.stringify(binding);
       const originalToken = this.sessionResumeToken(session.id);
@@ -1893,9 +1929,13 @@ export class SeatLifecycleService {
     if (!pane.ok || pane.pane !== binding.tmuxPane) return { ok: false as const, code: "binding_changed", message: "The managed terminal binding changed; context was not delivered." };
     const adapter = seatAdapter(this.runtimeAdapters, node.runtime, session.community_harness);
     if (!adapter) return { ok: false as const, code: "runtime_adapter_missing", message: "The configured runtime adapter is unavailable." };
-    const generation = node.runtime === "claude-code" ? this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid : undefined;
+    const generation = node.runtime === "claude-code" || node.runtime === "antigravity" ? this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid : undefined;
     const currentBinding = { ...binding, cwd: node.cwd ?? ".", ...(generation ? { launchGeneration: generation } : {}) };
-    const evidence = node.runtime === "claude-code" ? this.sessionRegistry.claudeReadinessOptions(session.id) : undefined;
+    const evidence = node.runtime === "claude-code"
+      ? this.sessionRegistry.claudeReadinessOptions(session.id)
+      : node.runtime === "antigravity"
+        ? (() => { const token = this.sessionResumeToken(session.id); return token ? { resumeToken: token } : undefined; })()
+        : undefined;
     const ready = evidence
       ? await adapter.checkReady(currentBinding, evidence)
       : await adapter.checkReady(currentBinding);
@@ -2726,6 +2766,7 @@ export class SeatLifecycleService {
       return { ok: false, code: "not_claude", message: `${input.seatRef} isn't a Claude Code seat now (${runtime ?? "runtime unknown"}); a fleet run restarts Claude Code seats only, so nothing was restarted.` };
     }
     if (!input.codexOnly && runtime === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
+    if (!input.codexOnly && runtime === "antigravity") return this.restartAntigravityInPlace(resolved, input, gone);
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
@@ -2766,6 +2807,12 @@ export class SeatLifecycleService {
       if ("code" in claude) return claude;
       const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
       return "code" in target ? target : claude.verify(target, input.fleetRun !== undefined ? { fleetRun: input.fleetRun } : {});
+    }
+    if (this.seatRuntime(resolved) === "antigravity") {
+      const antigravity = this.antigravityRestarter();
+      if ("code" in antigravity) return antigravity;
+      const target = gone(await this.antigravityInPlaceTarget(resolved, input.seatRef));
+      return "code" in target ? target : antigravity.verify(target);
     }
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
@@ -2817,6 +2864,87 @@ export class SeatLifecycleService {
     });
   }
 
+  private async restartAntigravityInPlace(
+    resolved: ResolvedSeat,
+    input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; fingerprint?: string | null },
+    gone: <T>(r: T | SeatRefusal) => T | SeatRefusal,
+  ): Promise<RestartInPlaceResult> {
+    const prepared = this.antigravityRestarter();
+    if ("code" in prepared) return prepared;
+    if (input.plan) {
+      const target = gone(await this.antigravityInPlaceTarget(resolved, input.seatRef));
+      return "code" in target ? target : prepared.plan(target);
+    }
+    const seenStartedSeq = prepared.latestStartedSeq(resolved.nodeId);
+    const run = async (): Promise<RestartInPlaceResult> => {
+      const target = gone(await this.antigravityInPlaceTarget(resolved, input.seatRef));
+      if ("code" in target) return target;
+      return prepared.execute(target, {
+        reason: input.reason ?? "",
+        operator: input.operator ?? null,
+        seenStartedSeq,
+        fingerprint: input.fingerprint ?? null,
+      });
+    };
+    const guard = this.tmuxAdapter.deliveryGuard;
+    return guard && !guard.ownsLifecycle(resolved.nodeId) ? guard.lifecycle([resolved.nodeId], run) : run();
+  }
+
+  private antigravityRestarter(): AntigravityInPlaceRestart | SeatRefusal {
+    const adapter = this.runtimeAdapters["antigravity"] as (RuntimeAdapter & Partial<InPlaceAntigravityLauncher>) | undefined;
+    if (!adapter?.prepareRestart || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.readSidecar) {
+      return { ok: false, code: "runtime_adapter_missing", message: "The Antigravity runtime adapter with in-place restart is unavailable in this daemon." };
+    }
+    const activity = this.activityOracle?.getSeatState ? this.activityOracle as { getSeatState(nodeId: string): ArbitratedSeatState | null } : null;
+    return new AntigravityInPlaceRestart({
+      db: this.db,
+      sessionRegistry: this.sessionRegistry,
+      eventBus: this.eventBus,
+      tmux: this.tmuxAdapter,
+      antigravity: adapter as InPlaceAntigravityLauncher,
+      activity,
+      listProcesses: this.listProcesses,
+      ...(this.inPlaceRestartTiming ? { timing: this.inPlaceRestartTiming } : {}),
+      ...(this.inPlaceRestartDaemonStartedAt ? { daemonStartedAt: this.inPlaceRestartDaemonStartedAt } : {}),
+    });
+  }
+
+  private async antigravityInPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<AntigravityRestartTarget | SeatRefusal> {
+    const shared = await this.inPlaceSeat(resolved, seatRef, "antigravity");
+    if ("code" in shared) return shared;
+    const { seat, node, session, binding } = shared;
+    let applied: NodeBinding;
+    try {
+      applied = new NativePermissionStore(this.db).apply({
+        ...binding,
+        cwd: node.cwd ?? ".",
+        ...(node.model ? { model: node.model } : {}),
+        ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}),
+      }, "antigravity");
+    } catch (error) {
+      return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };
+    }
+    const savedEffort = resolveSeatEffort(node);
+    let launchGeneration: string | undefined;
+    try { launchGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid; } catch { /* ignore */ }
+    return {
+      seat,
+      sessionId: session.id,
+      sessionName: session.session_name,
+      saved: {
+        model: node.model ?? null,
+        effort: savedEffort.effective ?? null,
+        effortSource: savedEffort.source,
+        posture: applied.permissionMode ?? applied.launchPosture ?? null,
+      },
+      binding: {
+        ...applied,
+        ...(launchGeneration ? { launchGeneration } : {}),
+        ...(savedEffort.effective ? { effort: savedEffort.effective } : {}),
+      },
+    };
+  }
+
   private inPlaceRestarter(): CodexInPlaceRestart | SeatRefusal {
     const adapter = this.runtimeAdapters["codex"] as (RuntimeAdapter & Partial<InPlaceCodexLauncher>) | undefined;
     if (!adapter?.buildResumeCommand || !adapter.verifyResumeInPane || !adapter.sendResumeCommand) {
@@ -2860,13 +2988,13 @@ export class SeatLifecycleService {
 
   /** The refusals every in-place restart shares: the seat's runtime, typing protection, a live launched session and its
    *  bound pane. */
-  private async inPlaceSeat(resolved: ResolvedSeat, seatRef: string, runtime: "codex" | "claude-code"): Promise<SeatRefusal
+  private async inPlaceSeat(resolved: ResolvedSeat, seatRef: string, runtime: "codex" | "claude-code" | "antigravity"): Promise<SeatRefusal
     | { seat: SeatDescriptor; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; session: LatestSessionRow; binding: NonNullable<ReturnType<SessionRegistry["getBindingForNode"]>> }> {
     const seat = this.describe(resolved);
     const node = this.rigRepo.getRig(seat.rigId)?.nodes.find((candidate) => candidate.id === seat.nodeId);
     if (!node) return { ok: false, code: "seat_not_found", message: `Seat "${seatRef}" no longer exists.`, guidance: SEAT_LOOKUP_GUIDANCE };
     if (node.runtime !== runtime) {
-      return { ok: false, code: runtime === "codex" ? "not_codex" : "not_claude", message: `Seat "${seatRef}" runs ${node.runtime ?? "an unknown runtime"}; in-place restart supports Codex and Claude Code seats only.` };
+      return { ok: false, code: runtime === "codex" ? "not_codex" : runtime === "antigravity" ? "not_antigravity" : "not_claude", message: `Seat "${seatRef}" runs ${node.runtime ?? "an unknown runtime"}; in-place restart supports Codex, Claude Code and Antigravity seats only.` };
     }
     if (preferenceHoldsLifecycle(this.tmuxAdapter.deliveryGuard?.preference(node.id))) {
       return { ok: false, code: "typing_guard_enabled", message: "Typing protection blocks lifecycle operations for this seat; nothing was restarted." };

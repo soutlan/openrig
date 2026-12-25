@@ -10,12 +10,14 @@ import { FRESHNESS_THRESHOLD_MS, type ContextUsageStore } from "./context-usage-
 import {
   ANTIGRAVITY_STATUSLINE_SOURCE,
   findAntigravityProcessInPane,
+  isEffortFreeAntigravityModel,
   isValidAntigravityUuid,
   parseAntigravitySidecar,
   type AntigravitySidecar,
 } from "../adapters/antigravity-launch.js";
-import type { NativeProcessRow } from "./native-process-lineage.js";
-import type { NativeEffortObservation } from "./seat-effort.js";
+import type { NativeProcessLister, NativeProcessRow } from "./native-process-lineage.js";
+import { listNativeProcesses, processArgv } from "./native-process-lineage.js";
+import { emittedEffortFromArgv, readNativeEffort, type EffortResolution, type NativeEffortObservation } from "./seat-effort.js";
 import type { NodeInventoryEntry } from "./types.js";
 import type { ModelObservation } from "./model-divergence/current-model-reader.js";
 
@@ -119,6 +121,104 @@ export function readAntigravityNativeEffort(
     outcome: "recorded",
     detail: "Antigravity reported this effort level in its live statusLine telemetry.",
   };
+}
+
+/**
+ * Observe emitted launch `--effort` and live statusLine sidecar effort for an Antigravity seat,
+ * passing the statusLine sidecar path (NEVER transcript_path) into `readNativeEffort("antigravity", ...)`
+ * with TOCTOU re-verification of live pane process, binding, token, and occupant generation.
+ */
+export async function observeAntigravityEffortReport(input: {
+  nodeId: string;
+  sessionName: string;
+  target: string;
+  saved: EffortResolution;
+  tmux: { getPanePid(target: string): Promise<number | null> };
+  listProcesses?: NativeProcessLister;
+  transcripts?: {
+    readSidecar(sessionName: string): { ok: true; data: unknown } | { ok: false };
+    getSidecarPath?(sessionName: string): string;
+  };
+  currentGeneration: () => string | undefined;
+  isContinuedByAdoption: (nodeId: string, generation: string) => boolean;
+  snapshotState: () => string;
+  currentResumeToken: () => string | null;
+}): Promise<{
+  emitted:
+    | { state: "observed"; value: string | null; pid: number; startedAt: string | null; matchesSaved: boolean }
+    | { state: "unknown"; detail: string };
+  observed: NativeEffortObservation & { matchesEmitted?: boolean };
+}> {
+  const beforeState = input.snapshotState();
+  const originalToken = input.currentResumeToken();
+  const originalGeneration = input.currentGeneration();
+  const list = input.listProcesses ?? listNativeProcesses;
+
+  const findLiveAgy = async (): Promise<NativeProcessRow | null> => {
+    const panePid = await input.tmux.getPanePid(input.target).catch(() => null);
+    if (!panePid) return null;
+    try {
+      const rows = await list();
+      return findAntigravityProcessInPane(rows, panePid) ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const agyProc = await findLiveAgy();
+  if (!agyProc) {
+    return {
+      emitted: { state: "unknown", detail: "No single Antigravity (agy) process could be read in the seat's pane." },
+      observed: { state: "not_verified", detail: "The running agy process could not be read, so no statusLine sample can be tied to this launch." },
+    };
+  }
+
+  const argv = processArgv(agyProc.command);
+  const flag = emittedEffortFromArgv("antigravity", argv);
+  const emittedValue = flag.flag === "present" ? flag.value : null;
+  const emitted = {
+    state: "observed" as const,
+    value: emittedValue,
+    pid: agyProc.pid,
+    startedAt: agyProc.startedAt ?? null,
+    matchesSaved: emittedValue === input.saved.effective,
+  };
+
+  let observed: NativeEffortObservation & { matchesEmitted?: boolean };
+  const sidecarPath = input.transcripts?.getSidecarPath?.(input.sessionName) ?? null;
+  const sidecarRead = input.transcripts?.readSidecar(input.sessionName);
+  if (!sidecarPath || !sidecarRead?.ok) {
+    observed = { state: "not_verified", detail: "The Antigravity statusLine sidecar is not available for this seat." };
+  } else {
+    const meta = extractAntigravityObservedMetadata(sidecarRead.data);
+    const generationMatches = !originalGeneration
+      || (Boolean(meta?.occupantGeneration)
+        && (meta!.occupantGeneration === originalGeneration
+          || input.isContinuedByAdoption(input.nodeId, meta!.occupantGeneration!)));
+    const sessionMatches = !meta?.sessionName || meta.sessionName === input.sessionName;
+    const tokenMatches = !originalToken || !meta?.conversationId || meta.conversationId === originalToken;
+    if (!meta || !sessionMatches || !generationMatches || !tokenMatches) {
+      observed = { state: "not_verified", detail: "The Antigravity statusLine sidecar does not match the current seat occupant or conversation." };
+    } else {
+      const native = readNativeEffort("antigravity", sidecarPath, agyProc.startedAt ?? null);
+      observed = native.state === "observed" ? { ...native, matchesEmitted: native.value === emittedValue } : native;
+    }
+  }
+
+  const afterProc = await findLiveAgy();
+  if (
+    !afterProc ||
+    afterProc.pid !== agyProc.pid ||
+    (afterProc.startedAt ?? null) !== (agyProc.startedAt ?? null) ||
+    input.snapshotState() !== beforeState
+  ) {
+    return {
+      emitted: { state: "unknown", detail: "The seat or its Antigravity process changed while effort was read." },
+      observed: { state: "not_verified", detail: "The launch and statusLine sample could not be tied to the same current occupant." },
+    };
+  }
+
+  return { emitted, observed };
 }
 
 /**
@@ -226,12 +326,24 @@ export function attachAntigravityObservedFields<T extends NodeInventoryEntry>(
   });
   if (owner !== "current") return entry;
 
-  const nextEffort = meta.effort ?? entry.effort;
-  if (nextEffort === entry.effort && !meta.cliVersion) return entry;
+  let nextEffort = entry.effort;
+  let nextEffortSource = entry.effortSource;
+  if (meta.effort !== null) {
+    if (meta.effort !== entry.effort) {
+      nextEffort = meta.effort;
+      nextEffortSource = "observed";
+    }
+  } else if (meta.modelId && isEffortFreeAntigravityModel(meta.modelId) && entry.effort !== null) {
+    nextEffort = null;
+    nextEffortSource = "observed";
+  }
+
+  if (nextEffort === entry.effort && nextEffortSource === entry.effortSource && !meta.cliVersion) return entry;
 
   return {
     ...entry,
     effort: nextEffort,
+    effortSource: nextEffortSource,
     ...(meta.cliVersion ? { cliVersion: meta.cliVersion } : {}),
   };
 }
