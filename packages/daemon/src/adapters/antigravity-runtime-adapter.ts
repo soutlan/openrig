@@ -100,7 +100,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigra
     this.homeDir = deps.homeDir;
   }
 
-  private resolveSeatPaths(binding: Pick<NodeBinding, "nodeId" | "tmuxSession" | "seatSkillsRoot">): AntigravitySeatStoragePaths {
+  private resolveSeatPaths(binding: Pick<NodeBinding, "nodeId" | "tmuxSession" | "canonicalSessionName" | "seatSkillsRoot">): AntigravitySeatStoragePaths {
     const seatIdentity = binding.nodeId ? this.resolveSeatIdentity?.(binding.nodeId) ?? null : null;
     return resolveAntigravitySeatStoragePaths({
       openrigHome: this.openrigHome,
@@ -108,7 +108,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigra
       agentsDir: this.agentsDir,
       seatIdentity,
       seatSkillsRoot: binding.seatSkillsRoot,
-      sessionName: binding.tmuxSession,
+      sessionName: binding.canonicalSessionName ?? binding.tmuxSession,
     });
   }
 
@@ -362,6 +362,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigra
 
     const outcome = await this.launcher.launch({
       sessionName: binding.tmuxSession,
+      canonicalSessionName: binding.canonicalSessionName,
       cwd: binding.cwd,
       seatRoot: paths.seatRoot,
       agentName,
@@ -450,9 +451,10 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigra
       return { ready: false, code: "awaiting_runtime", reason: "No live agy process found in the bound pane" };
     }
 
-    const sidecar = this.launcher.readSidecar(binding.tmuxSession);
+    const telemetrySession = binding.canonicalSessionName ?? binding.tmuxSession;
+    const sidecar = this.launcher.readSidecar(telemetrySession);
     const verification = verifyAntigravitySidecarForProcess(sidecar, {
-      sessionName: binding.tmuxSession,
+      sessionName: telemetrySession,
       generation: binding.launchGeneration ?? null,
       processStartedAt: agyProc.startedAt ?? null,
       expectedConversationId: options?.resumeToken ?? null,
@@ -475,7 +477,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigra
 
   async prepareRestart(
     binding: NodeBinding,
-    opts: { conversationId: string; preview?: boolean },
+    opts: { conversationId: string; preview?: boolean; launchShell?: string },
   ): Promise<({ ok: true } & PreparedAntigravityRestart) | { ok: false; error: string }> {
     if (!binding.tmuxSession) {
       return { ok: false, error: "No tmux session bound — cannot prepare Antigravity restart" };
@@ -538,6 +540,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigra
 
     const prepared = await this.launcher.prepareLaunchCommand({
       sessionName: binding.tmuxSession,
+      canonicalSessionName: binding.canonicalSessionName,
       cwd: binding.cwd,
       seatRoot: paths.seatRoot,
       agentName,
@@ -551,6 +554,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigra
       generation: binding.launchGeneration,
       conversationId: opts.conversationId,
       preview: opts.preview,
+      launchShell: opts.launchShell,
     });
     if (!prepared.ok) return { ok: false, error: prepared.message };
 
@@ -574,6 +578,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigra
     const outcome = await this.launcher.sendLaunchCommand(
       {
         sessionName: binding.tmuxSession,
+        canonicalSessionName: binding.canonicalSessionName,
         cwd: binding.cwd,
         nodeId: binding.nodeId,
         generation: binding.launchGeneration,
@@ -594,6 +599,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter, InPlaceAntigra
     const outcome = await this.launcher.verifyRestartReady(
       {
         sessionName: binding.tmuxSession,
+        canonicalSessionName: binding.canonicalSessionName,
         cwd: binding.cwd,
         nodeId: binding.nodeId,
         generation: binding.launchGeneration,

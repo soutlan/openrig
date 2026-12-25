@@ -406,8 +406,8 @@ describe("Antigravity per-seat --agent projection, guidance, hooks, and Shared-C
       collectorScriptPath: "/opt/collector.cjs",
       contextSidecarPath: (s) => path.join(sidecarDir, `${s}.json`),
       listProcesses: async () => [
-        { pid: 4000, ppid: 1, command: "zsh", executableName: "zsh", startedAt: "2026-12-25T09:59:00.000Z" },
-        { pid: 4010, ppid: 4000, command: "agy --no-server", executableName: "agy", startedAt: processStartedAt },
+        { pid: 4000, ppid: 1, pgid: 4000, tpgid: 4010, command: "zsh", executableName: "zsh", startedAt: "2026-12-25T09:59:00.000Z" },
+        { pid: 4010, ppid: 4000, pgid: 4010, tpgid: 4010, command: "agy --no-server", executableName: "agy", startedAt: processStartedAt },
       ],
       pollMs: 5,
       maxWaitMs: 500,

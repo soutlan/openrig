@@ -111,7 +111,7 @@ export interface StagedLaunch {
   canonicalSession: string;
   /** Target materials (seat storage, projection, pre-launch files), before the harness starts; returns notes. */
   prepare: (binding: NodeBinding, adapter: RuntimeAdapter) => Promise<string[]>;
-  binding?: Partial<Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "runtimeSwitchFrom" | "runtimeSwitchAllow" | "claudeForkFrom" | "accountHome" | "accountToken">>;
+  binding?: Partial<Pick<NodeBinding, "seatSkillsRoot" | "claudeManagedBlockFile" | "runtimeSwitchFrom" | "runtimeSwitchAllow" | "claudeForkFrom" | "accountHome" | "accountToken" | "canonicalSessionName">>;
   /** #4719: the successor's first turn, composed from prepare's notes. A community harness whose preset declares
    *  first_input gets it at launch (OPENRIG_FIRST_INPUT); other runtimes never call it. */
   firstInputText?: (notes: string[]) => string;
@@ -549,7 +549,7 @@ export class SuccessorSessionLauncher {
       }
       const adapter = this.adapterFor(input.node.runtime);
       const binding = successorBinding(input.node, input.stagingSession, pane, input.node.cwd ?? undefined,
-        input.occupantGeneration, input.staged.binding);
+        input.occupantGeneration, input.node.runtime === "antigravity" ? { ...input.staged.binding, canonicalSessionName: input.canonicalSession } : input.staged.binding);
       if (input.forkSource && adapter) {
         binding.stagedClaudeFork = true;
         finishFork = (committed) => adapter.finishStagedClaudeFork?.(binding, committed);

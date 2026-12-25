@@ -55,9 +55,9 @@ import { SEAT_FOLDER_ENV_NAMES, recordSeatFolderEnvInSession, seatFolderEnvWarni
 import { classifyPaneActivity, screenWithoutPromptSuggestion } from "./session-transport.js";
 import {
   applyAntigravitySetPermissions,
-  mapAntigravityPermissionPolicy,
+  resolveAntigravitySwitchPermission,
   validateAntigravityPermissionMode,
-  type AntigravityPermissionMode,
+  type AntigravitySwitchPermission,
 } from "./antigravity-permissions.js";
 
 /** A Claude successor's own switch steps, as allow rules for its launch: its identity read, this switch's confirmation as
@@ -405,16 +405,15 @@ export class SeatRuntimeSwitchService {
     // another runtime.
     const permissions = new NativePermissionStore(db);
     let selection: ProvenancedPermissionSelection | null = null;
-    let antigravityPermissionMode: AntigravityPermissionMode | "inherit" | null = null;
+    let antigravity: AntigravitySwitchPermission | null = null;
     let sourceSelection: StoredNativePermissionSelection | null = null;
     let kept = false;
     try {
       sourceSelection = permissions.read(node.id);
       const mode = explicit.permissionMode;
       if (target === "antigravity") {
-        if (mode !== undefined) {
-          antigravityPermissionMode = mode === "inherit" ? "inherit" : validateAntigravityPermissionMode(mode, "permissionMode");
-        }
+        antigravity = resolveAntigravitySwitchPermission(db, node, mode === undefined ? null
+          : mode === "inherit" ? "inherit" : validateAntigravityPermissionMode(mode, "permissionMode"), this.deps.openrigHome);
       } else if (mode === undefined && node.runtime === target && sourceSelection?.runtime === target) {
         selection = sourceSelection;
         kept = true;
@@ -445,8 +444,7 @@ export class SeatRuntimeSwitchService {
       ...(input.accountHome !== undefined ? { accountHome: input.accountHome } : {}),
       ...(input.accountToken ? { accountToken: input.accountToken } : {}),
       settings: materials.settings,
-      permission: target === "antigravity" && antigravityPermissionMode && antigravityPermissionMode !== "inherit"
-        ? { mode: antigravityPermissionMode, source: "explicit" }
+      permission: antigravity ? { mode: antigravity.mode, source: antigravity.source }
         : selection ? { mode: selection.mode, source: kept ? "kept" : "explicit", ...(isNewTeamAutoDefault(selection) ? { automaticDefault: true } : {}) } : { mode: "inherit", source: "member_or_rig_policy" },
       dropped,
       costs: target === "pi" && node.runtime === "pi" ? PI_ACCOUNT_COSTS : COSTS,
@@ -467,7 +465,7 @@ export class SeatRuntimeSwitchService {
       return { ok: true, dryRun: true, changed: true, ...plan, ...(permissionCheck ? { permissionCheck } : {}) };
     }
     return this.execute({ input: { ...input, reason }, node, seatRef, sessionName: sessionName!, predecessorPane: binding!.tmuxPane!,
-      predecessorGeneration: predecessorGeneration!, target, materials, selection, antigravityPermissionMode, plan, accountBinding, changesPiRuntime });
+      predecessorGeneration: predecessorGeneration!, target, materials, selection, antigravity, plan, accountBinding, changesPiRuntime });
   }
 
   private launchPermission(node: Pick<Node, "id" | "rigId">, target: SwitchRuntime, override: ReturnType<NativePermissionStore["launchOverride"]>) {
@@ -476,7 +474,7 @@ export class SeatRuntimeSwitchService {
     const posture = override.launchPosture ?? policyPosture;
     // Codex has no auto mode; it launches at the floor, as its permission resolution says.
     const launchPosture = posture === "auto" && target === "codex" ? "floor" : posture;
-    const permissionMode = override.permissionMode ?? (posture === "auto" && (target === "claude-code" || target === "antigravity") ? "auto" : undefined);
+    const permissionMode = override.permissionMode ?? (posture === "auto" && target === "claude-code" ? "auto" : undefined);
     return { launchPosture, permissionMode };
   }
 
@@ -533,7 +531,7 @@ export class SeatRuntimeSwitchService {
   private async execute(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; seatRef: string; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: ProvenancedPermissionSelection | null; antigravityPermissionMode: AntigravityPermissionMode | "inherit" | null; plan: RuntimeSwitchPlan;
+    selection: ProvenancedPermissionSelection | null; antigravity: AntigravitySwitchPermission | null; plan: RuntimeSwitchPlan;
     accountBinding: { accountHome?: string | null; accountToken?: ClaudeSeatTokenRef | null }; changesPiRuntime: boolean;
   }): Promise<SetRuntimeResult> {
     const { db, rigRepo, sessionRegistry, tmuxAdapter: tmux } = this.deps;
@@ -596,12 +594,7 @@ export class SeatRuntimeSwitchService {
     };
 
     // 1. The successor, on the target runtime, beside the predecessor.
-    const agyMapped = target === "antigravity" && ctx.antigravityPermissionMode && ctx.antigravityPermissionMode !== "inherit"
-      ? mapAntigravityPermissionPolicy({ explicitMode: ctx.antigravityPermissionMode })
-      : null;
-    const { launchPosture, permissionMode } = agyMapped
-      ? { launchPosture: agyMapped.launchPosture, permissionMode: agyMapped.permissionMode }
-      : this.launchPermission(node, target, override);
+    const { launchPosture, permissionMode } = ctx.antigravity ?? this.launchPermission(node, target, override);
     const targetNode = { id: node.id, runtime: target };
     const corePluginDir = seatCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
     const codexCorePluginDir = seatCodexCorePluginDir(targetNode, db, materials.pluginPaths, this.deps.pluginsDir);
@@ -640,8 +633,7 @@ export class SeatRuntimeSwitchService {
         ...(override.claudeNativeDefault && target === "claude-code" ? { claudeNativeDefault: true } : {}),
         automaticPermissionFallback: override.automaticPermissionFallback,
         ...(override.codexPermissions ? { codexPermissions: override.codexPermissions } : {}),
-        ...(override.antigravityPermissions ? { antigravityPermissions: override.antigravityPermissions } : {}),
-        ...(override.antigravityMcp ? { antigravityMcp: override.antigravityMcp } : {}),
+        antigravityPermissions: ctx.antigravity?.antigravityPermissions, antigravityMcp: ctx.antigravity?.antigravityMcp,
         nonInterruptive: rigRepo.getRigNonInterruptive(node.rigId), launchPosture, ...(permissionMode ? { permissionMode } : {}),
         seatEnv: withPluginDirs({ ...rigRepo.getEffectiveSeatEnv(node.id, changesPiRuntime || ctx.input.accountHome === undefined),
           ...(ctx.input.accountHome !== undefined && target in RUNTIME_HOME_VAR ? { [RUNTIME_HOME_VAR[target as keyof typeof RUNTIME_HOME_VAR]]: ctx.input.accountHome } : {}) }, [corePluginDir, target === "claude-code" ? materials.seatSkills.pluginDir : undefined]),
@@ -819,7 +811,7 @@ export class SeatRuntimeSwitchService {
   private commit(ctx: {
     input: SetRuntimeInput & { reason: string }; node: NonNullable<ReturnType<RigRepository["getRig"]>>["nodes"][number]; sessionName: string;
     predecessorPane: string; predecessorGeneration: string; target: SwitchRuntime; materials: RuntimeSwitchMaterials;
-    selection: ProvenancedPermissionSelection | null; antigravityPermissionMode: AntigravityPermissionMode | "inherit" | null; plan: RuntimeSwitchPlan;
+    selection: ProvenancedPermissionSelection | null; antigravity: AntigravitySwitchPermission | null; plan: RuntimeSwitchPlan;
     id: string; successorGeneration: string; successorPane: string;
     /** The successor binding's guidance destination, once its materials were prepared. */
     successorGuidance?: { claudeManagedBlockFile?: string; guidanceFile?: string | null };
@@ -834,7 +826,8 @@ export class SeatRuntimeSwitchService {
     const notifications: PersistedEvent[] = [];
     const afterCommit: Array<() => void> = [];
     let claimsMoved = 0;
-    const event = db.transaction(() => {
+    let undoPermissionFile: (() => void) | undefined;
+    const commitSeat = db.transaction(() => {
       // The seat must be exactly as the switch found it.
       const binding = sessionRegistry.getBindingForNode(node.id);
       if (binding?.tmuxSession !== ctx.sessionName || binding.tmuxPane !== ctx.predecessorPane
@@ -861,24 +854,9 @@ export class SeatRuntimeSwitchService {
           ctx.input.accountToken ? JSON.stringify(ctx.input.accountToken) : null, node.id);
       // A kept choice stays as the seat's record has it, with who chose it and why; an explicit one, or none, is written as before.
       // Never write "antigravity" into SQLite node_permission_selections (CHECK constrains it to codex/claude-code);
-      // clear any source SQLite selection and persist Antigravity's mode into per-seat permissions.json in afterCommit.
-      if (ctx.plan.permission.source !== "kept") {
+      // clear any source SQLite selection and persist Antigravity's mode into per-seat permissions.json below.
+      if (target === "antigravity" || ctx.plan.permission.source !== "kept") {
         new NativePermissionStore(db).write(node.id, target === "antigravity" ? null : ctx.selection, ctx.input.requestedBy?.trim() || ctx.sessionName, ctx.input.reason);
-      }
-      if (target === "antigravity" && ctx.antigravityPermissionMode !== null) {
-        const agyMode = ctx.antigravityPermissionMode;
-        const rigName = rigRepo.getRig(node.rigId)?.rig.name ?? node.rigId;
-        afterCommit.push(() => {
-          applyAntigravitySetPermissions({
-            db,
-            eventBus,
-            seat: { nodeId: node.id, rigId: node.rigId, rigName, logicalId: node.logicalId, runtime: "antigravity" },
-            mode: agyMode,
-            actor: ctx.input.requestedBy?.trim() || ctx.sessionName,
-            reason: ctx.input.reason,
-            openrigHome: this.deps.openrigHome,
-          });
-        });
       }
       // One explicit Codex choice: the switch's mode replaces the seat's envelope here, and the event says so. A kept mode isn't a
       // new choice, so it leaves any envelope alone, including one recorded while the successor waited to confirm.
@@ -953,11 +931,22 @@ export class SeatRuntimeSwitchService {
       // The newest default restore describes the committed target, even if the daemon stops right after this.
       new SnapshotCapture({ db, rigRepo, sessionRegistry, eventBus, snapshotRepo: new SnapshotRepository(db), checkpointStore: new CheckpointStore(db) })
         .captureSnapshot(node.rigId, "runtime-switch", { deferNotify: (persisted) => notifications.push(persisted) });
+      // Last, so little can fail after it: the mode the successor was launched with (or a cleared one, for an explicit inherit)
+      // becomes the seat's own. A mode that can't be saved fails the commit, and a commit that fails puts the file back.
+      if (ctx.antigravity && ctx.antigravity.source !== "kept") {
+        const saved = applyAntigravitySetPermissions({ db, eventBus, mode: ctx.antigravity.mode, reason: ctx.input.reason,
+          actor: ctx.input.requestedBy?.trim() || ctx.sessionName, openrigHome: this.deps.openrigHome,
+          seat: { nodeId: node.id, rigId: node.rigId, rigName: rigRepo.getRig(node.rigId)?.rig.name ?? node.rigId, logicalId: node.logicalId, runtime: target },
+          within: { deferNotify: (persisted) => notifications.push(persisted), onReplaced: (undo) => { undoPermissionFile = undo; } } });
+        if (!saved.ok) throw new Error(`the Antigravity permission mode couldn't be saved: ${saved.message}`);
+      }
       return eventBus.persistWithinTransaction({ type: "seat.runtime_changed", rigId: node.rigId, nodeId: node.id, switchId: ctx.id, from: node.runtime!, to: target,
         reason: ctx.input.reason, requestedBy: ctx.input.requestedBy ?? null, generation: ctx.successorGeneration, previousGeneration: ctx.predecessorGeneration,
-        settings: { ...materials.settings }, dropped: ctx.plan.dropped, permissionSelection: ctx.selection ? ctx.selection.mode : "inherit", claimsMoved,
+        settings: { ...materials.settings }, dropped: ctx.plan.dropped, permissionSelection: ctx.antigravity?.mode ?? ctx.selection?.mode ?? "inherit", claimsMoved,
         ...(replaced !== undefined ? { replaced: { codexPermissions: replaced } } : {}) });
-    })();
+    });
+    let event: PersistedEvent;
+    try { event = commitSeat(); } catch (error) { undoPermissionFile?.(); throw error; }
     return { event, notifications, claimsMoved, afterCommit };
   }
 

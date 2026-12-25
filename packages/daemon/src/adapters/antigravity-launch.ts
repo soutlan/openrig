@@ -19,6 +19,9 @@ import {
   compileAntigravitySettingsPermissions,
 } from "../domain/antigravity-permissions.js";
 import { writeSafeAntigravitySeatFile } from "./antigravity-projection.js";
+import { selectForegroundAntigravityProcess, type AntigravityProcessRow } from "./antigravity-process-proof.js";
+
+export { isAntigravityProcessRow } from "./antigravity-process-proof.js";
 
 export const ANTIGRAVITY_RUNTIME = "antigravity" as const;
 export const ANTIGRAVITY_RESUME_TYPE = "antigravity_id" as const;
@@ -130,7 +133,10 @@ export interface AntigravitySeatLauncherDeps {
 }
 
 export interface AntigravityLaunchRequest {
+  /** The physical tmux session the launch is typed into (a staging session during a runtime switch). */
   sessionName: string;
+  /** The seat's canonical session, which `OPENRIG_SESSION_NAME` and the statusLine sidecar carry. Defaults to `sessionName`. */
+  canonicalSessionName?: string;
   cwd: string;
   seatRoot?: string;
   model?: string | null;
@@ -144,6 +150,13 @@ export interface AntigravityLaunchRequest {
   nodeId?: string;
   generation?: string;
   conversationId?: string;
+  /** In-place restart only: the shell that will run this command, since the pane's foreground is still the old `agy`. */
+  launchShell?: string;
+}
+
+/** The identity an `agy` launch reports telemetry under, wherever its pane physically is. */
+export function antigravityTelemetrySession(request: Pick<AntigravityLaunchRequest, "sessionName" | "canonicalSessionName">): string {
+  return request.canonicalSessionName ?? request.sessionName;
 }
 
 export type AntigravityLaunchOutcome =
@@ -424,48 +437,10 @@ export function buildAntigravityLaunchCommand(opts: AntigravityLaunchOpts): {
   };
 }
 
-function executableBaseName(token: string): string {
-  return (token.split(/[\\/]/).pop() ?? token).toLowerCase().replace(/\.exe$/, "");
-}
-
-/** Whether a process table row represents a live Antigravity CLI (`agy`) process. */
-export function isAntigravityProcessRow(row: Pick<NativeProcessRow, "command" | "executableName" | "argv" | "state">): boolean {
-  if (row.state === "Z") return false;
-  if (row.executableName && executableBaseName(row.executableName) === "agy") return true;
-  const firstArg = row.argv?.[0] ?? row.command.trim().split(/\s+/, 1)[0] ?? "";
-  return executableBaseName(firstArg) === "agy";
-}
-
-/** Find a live `agy` process in the bound tmux pane's process lineage. */
-export function findAntigravityProcessInPane<T extends Pick<NativeProcessRow, "pid" | "ppid" | "command" | "executableName" | "argv" | "startedAt" | "state">>(
-  rows: readonly T[],
-  panePid: number,
-): T | undefined {
-  const byPid = new Map(rows.map((row) => [row.pid, row]));
-  const byParent = new Map<number, T[]>();
-  for (const row of rows) {
-    const list = byParent.get(row.ppid) ?? [];
-    list.push(row);
-    byParent.set(row.ppid, list);
-  }
-  const queue = [panePid];
-  const seen = new Set<number>();
-  const matches: T[] = [];
-  while (queue.length > 0) {
-    const pid = queue.shift()!;
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    const row = byPid.get(pid);
-    if (row && isAntigravityProcessRow(row)) {
-      matches.push(row);
-    }
-    for (const child of byParent.get(pid) ?? []) {
-      queue.push(child.pid);
-    }
-  }
-  if (matches.length === 0) return undefined;
-  // Prefer the lowest PID match deterministically when multiple exist in the same pane.
-  return matches.sort((a, b) => a.pid - b.pid)[0];
+/** The pane's one live foreground `agy` (see `antigravity-process-proof.ts`), or undefined when it isn't proven. */
+export function findAntigravityProcessInPane<T extends AntigravityProcessRow>(rows: readonly T[], panePid: number): T | undefined {
+  const selected = selectForegroundAntigravityProcess(rows, panePid);
+  return selected.ok ? selected.process : undefined;
 }
 
 export async function observeAntigravityPaneStartedAt(input: {
@@ -642,10 +617,11 @@ export class AntigravitySeatLauncher {
       };
     }
 
-    const fallbackPaths = this.paths(sessionName);
+    const telemetrySession = antigravityTelemetrySession(request);
+    const fallbackPaths = this.paths(telemetrySession);
     const seatRoot = request.seatRoot ?? fallbackPaths.seatRoot;
     const settingsPath = nodePath.join(seatRoot, "settings.json");
-    const sidecarPath = this.sidecarPath(sessionName);
+    const sidecarPath = this.sidecarPath(telemetrySession);
     if (!request.preview) {
       try {
         const settings = buildAntigravitySettingsJson(
@@ -700,6 +676,7 @@ export class AntigravitySeatLauncher {
           generation: request.generation,
           runtime: ANTIGRAVITY_RUNTIME,
           launchWrapper: request.launchWrapper,
+          ...(request.launchShell !== undefined ? { launchShell: request.launchShell } : {}),
         });
       } catch {
         return {
@@ -788,9 +765,10 @@ export class AntigravitySeatLauncher {
         const agyProc = rows ? findAntigravityProcessInPane(rows, panePid) : undefined;
         if (agyProc) {
           shellSeen = 0;
-          const sidecar = this.readSidecar(request.sessionName);
+          const telemetrySession = antigravityTelemetrySession(request);
+          const sidecar = this.readSidecar(telemetrySession);
           const verification = verifyAntigravitySidecarForProcess(sidecar, {
-            sessionName: request.sessionName,
+            sessionName: telemetrySession,
             generation: request.generation,
             processStartedAt: agyProc.startedAt ?? null,
             expectedConversationId: request.conversationId ?? null,

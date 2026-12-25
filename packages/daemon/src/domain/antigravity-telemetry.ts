@@ -17,7 +17,7 @@ import {
 } from "../adapters/antigravity-launch.js";
 import type { NativeProcessLister, NativeProcessRow } from "./native-process-lineage.js";
 import { listNativeProcesses, processArgv } from "./native-process-lineage.js";
-import { emittedEffortFromArgv, readNativeEffort, type EffortResolution, type NativeEffortObservation } from "./seat-effort.js";
+import { emittedEffortFromArgv, type EffortResolution, type NativeEffortObservation } from "./seat-effort.js";
 import type { NodeInventoryEntry } from "./types.js";
 import type { ModelObservation } from "./model-divergence/current-model-reader.js";
 
@@ -81,12 +81,6 @@ export function readAntigravityNativeEffort(
   if (!sidecarPath) {
     return { state: "not_verified", detail: "The Antigravity statusLine sidecar path isn't known to OpenRig." };
   }
-  const sinceSec = lstartToMinTs(processStartedAt ?? undefined);
-  const sinceMs = processStartedAt ? Date.parse(processStartedAt) : NaN;
-  if (sinceSec === undefined && !Number.isFinite(sinceMs)) {
-    return { state: "not_verified", detail: "The running process's start time could not be read, so a sample can't be tied to this launch." };
-  }
-
   let raw: string;
   try {
     raw = readFileSync(sidecarPath, "utf-8");
@@ -94,8 +88,20 @@ export function readAntigravityNativeEffort(
     return { state: "not_verified", detail: `The Antigravity statusLine sidecar could not be read: ${(error as Error).message}` };
   }
 
-  const parsed = parseAntigravitySidecar(raw);
-  const meta = extractAntigravityObservedMetadata(parsed);
+  return antigravityEffortOfSample(extractAntigravityObservedMetadata(parseAntigravitySidecar(raw)), processStartedAt);
+}
+
+/** The effort one statusLine sample reports for the process started at `processStartedAt`. The caller owns the read, so the
+ *  sample whose ownership it checked is the sample that answers. */
+export function antigravityEffortOfSample(
+  meta: AntigravityObservedMetadata | null,
+  processStartedAt: string | null,
+): NativeEffortObservation {
+  const sinceSec = lstartToMinTs(processStartedAt ?? undefined);
+  const sinceMs = processStartedAt ? Date.parse(processStartedAt) : NaN;
+  if (sinceSec === undefined && !Number.isFinite(sinceMs)) {
+    return { state: "not_verified", detail: "The running process's start time could not be read, so a sample can't be tied to this launch." };
+  }
   if (!meta) {
     return { state: "not_verified", detail: "The sidecar is not a valid Antigravity statusLine sample." };
   }
@@ -125,7 +131,7 @@ export function readAntigravityNativeEffort(
 
 /**
  * Observe emitted launch `--effort` and live statusLine sidecar effort for an Antigravity seat,
- * passing the statusLine sidecar path (NEVER transcript_path) into `readNativeEffort("antigravity", ...)`
+ * reading the statusLine sidecar (NEVER transcript_path) exactly once, so the verified sample is the one reported,
  * with TOCTOU re-verification of live pane process, binding, token, and occupant generation.
  */
 export async function observeAntigravityEffortReport(input: {
@@ -137,7 +143,6 @@ export async function observeAntigravityEffortReport(input: {
   listProcesses?: NativeProcessLister;
   transcripts?: {
     readSidecar(sessionName: string): { ok: true; data: unknown } | { ok: false };
-    getSidecarPath?(sessionName: string): string;
   };
   currentGeneration: () => string | undefined;
   isContinuedByAdoption: (nodeId: string, generation: string) => boolean;
@@ -185,9 +190,8 @@ export async function observeAntigravityEffortReport(input: {
   };
 
   let observed: NativeEffortObservation & { matchesEmitted?: boolean };
-  const sidecarPath = input.transcripts?.getSidecarPath?.(input.sessionName) ?? null;
   const sidecarRead = input.transcripts?.readSidecar(input.sessionName);
-  if (!sidecarPath || !sidecarRead?.ok) {
+  if (!sidecarRead?.ok) {
     observed = { state: "not_verified", detail: "The Antigravity statusLine sidecar is not available for this seat." };
   } else {
     const meta = extractAntigravityObservedMetadata(sidecarRead.data);
@@ -200,7 +204,7 @@ export async function observeAntigravityEffortReport(input: {
     if (!meta || !sessionMatches || !generationMatches || !tokenMatches) {
       observed = { state: "not_verified", detail: "The Antigravity statusLine sidecar does not match the current seat occupant or conversation." };
     } else {
-      const native = readNativeEffort("antigravity", sidecarPath, agyProc.startedAt ?? null);
+      const native = antigravityEffortOfSample(meta, agyProc.startedAt ?? null);
       observed = native.state === "observed" ? { ...native, matchesEmitted: native.value === emittedValue } : native;
     }
   }

@@ -18,6 +18,9 @@ import { validateResumeToken } from "./resume-token-validation.js";
 import { lstartToMinTs } from "./codex-thread-id.js";
 import { extractAntigravityObservedMetadata } from "./antigravity-telemetry.js";
 import { ANTIGRAVITY_RUNTIME } from "../adapters/antigravity-launch.js";
+import { nearestAntigravityIn, type AntigravityProcessIdentity } from "../adapters/antigravity-process-proof.js";
+import { hookPidOf, launchFenceVerdict } from "./claude-launch-fence.js";
+import { listNativeProcessesOrThrow, type NativeProcessLister } from "./native-process-lineage.js";
 
 export const ANTIGRAVITY_SELF_REPORT_SOURCE = "antigravity:statusline" as const;
 export const ANTIGRAVITY_STRUCTURAL_PROMPT_SOURCE = "antigravity:structural-prompt" as const;
@@ -124,6 +127,61 @@ export function shouldSupersedeAntigravityPermissionPrompt(
 }
 
 /**
+ * `self-report` outranks `lifecycle-hooks`, but a statusLine sample is a snapshot: once a newer hook boundary
+ * (PreInvocation, PostToolUse, Stop, ...) has said what the turn did next, the older sample no longer describes the
+ * seat. It stays superseded even after that hook ages out, until a strictly newer sample arrives.
+ */
+export function antigravityHookSupersedesSelfReport(
+  seatRuntime: string | null | undefined,
+  hookActivity: ActivityEvidence | null,
+  selfReport: ActivityEvidence,
+): boolean {
+  if (seatRuntime !== ANTIGRAVITY_RUNTIME || selfReport.rung !== "self-report" || !hookActivity) return false;
+  const hookAt = Date.parse(hookActivity.observedAt);
+  const selfAt = Date.parse(selfReport.observedAt);
+  return Number.isFinite(hookAt) && !(selfAt > hookAt);
+}
+
+/** The payloads of a seat's activity events, newest first. */
+type ActivityHistory = Pick<AgentActivityStore, "db">;
+
+/**
+ * Permission prompts and `ask_question` are independent waits, but a hook record holds one state. When a permission
+ * prompt clears over an `ask_question` nobody has answered, the question must be raised again: returns that hook, or null.
+ */
+export function antigravityElicitationAfterClear(
+  store: ActivityHistory,
+  cleared: { nodeId: string; sessionName: string; generation: string | null; occurredAt: string },
+): AntigravityHookEdge | null {
+  const rows = store.db.prepare(
+    "SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 32",
+  ).all(cleared.nodeId) as Array<{ payload: string }>;
+  for (const row of rows) {
+    const payload = JSON.parse(row.payload) as { sessionName?: string; activity?: AgentActivity };
+    const activity = payload.activity;
+    if (activity?.rawEvent === "PermissionPromptConfirmed" || activity?.rawEvent === "PermissionPromptCleared") continue;
+    const outstanding = payload.sessionName === cleared.sessionName
+      && (activity?.generation ?? null) === cleared.generation
+      && activity?.rawEvent === "Notification" && activity.rawSubtype === "elicitation_dialog";
+    return outstanding
+      ? { runtime: ANTIGRAVITY_RUNTIME, ...cleared, hookEvent: "Notification", subtype: "elicitation_dialog" }
+      : null;
+  }
+  return null;
+}
+
+/** A hook OpenRig records for a seat because its relay was lost, published exactly as an ingested one is. */
+export interface AntigravityHookEdge {
+  runtime: typeof ANTIGRAVITY_RUNTIME;
+  nodeId: string;
+  sessionName: string;
+  generation: string | null;
+  hookEvent: "PermissionPromptConfirmed" | "PermissionPromptCleared" | "Notification";
+  subtype: string;
+  occurredAt: string;
+}
+
+/**
  * Structural `needs-input-chrome` observation for an Antigravity pane:
  * reports visible interactive cards (command/file approval, Question N/M, Workspace Trust)
  * and withdraws on any non-card frame (including unsent composer drafts).
@@ -154,18 +212,18 @@ export interface AntigravitySelfReportInput {
   seatNodeId: string;
   readSidecar: (sessionName: string) => { ok: true; data: unknown } | { ok: false; reason?: string };
   sidecarPath?: string;
-  /** Live pane/agy PID when known. Explicit null means no live process was found (fail closed). */
-  pid?: number | null;
-  /** Optional process start timestamp (ps lstart or ISO) to reject pre-launch sidecars. */
-  processStartedAt?: string | null;
-  /** Optional persisted SeatIdentityVerdict to verify live pane PID and reject mismatches. */
+  /** The seat's `agy` as the shared foreground proof observed it for this session. Null: unproven, so nothing is reported. */
+  process: AntigravityProcessIdentity | null;
+  /** The persisted pane-identity verdict. It can only refuse: "unconfirmed" or a missing verdict is never proof. */
   verdict?: SeatIdentityVerdict | null;
-  /** Current registered occupant generation UUID, if known. */
-  currentGeneration?: string | null;
+  /** Current registered occupant generation UUID; without one, no sample's owner can be verified. */
+  currentGeneration: string | null;
   /** Whether a recorded generation was continued only by no-launch adoptions. */
   isOccupantContinuedByAdoption?: (nodeId: string, generation: string) => boolean;
-  /** Optional activity store to reconcile dropped PermissionPromptCleared / PermissionPromptConfirmed edges. */
-  activityStore?: Pick<AgentActivityStore, "getLatestForNode" | "recordHookEvent"> | null;
+  /** Reads the latest hook, to find permission edges whose relay was dropped. */
+  activityStore?: Pick<AgentActivityStore, "getLatestForNode" | "db"> | null;
+  /** Records a reconciled edge and feeds it to the oracle: the same ordered path an ingested hook takes. */
+  publishHookEdge?: (edge: AntigravityHookEdge) => void;
   isAlive?: (pid: number) => boolean;
   now?: () => Date;
   freshnessMs?: number;
@@ -173,16 +231,15 @@ export interface AntigravitySelfReportInput {
 
 /**
  * Read and verify the Antigravity `statusLine` sidecar as `self-report` rung evidence:
- *  - Verifies live pane PID (and rejects mismatch/session_missing verdicts or dead PIDs)
- *  - Verifies `session_name`, `occupant_generation` (or adoption continuation), `sampled_at` freshness,
- *    and `processStartedAt` when available
+ *  - Requires a proven live `agy` (PID and start time) that is still alive, and refuses a contradicting verdict
+ *  - Requires a sample from that process, by this session's current occupant (or its adoption continuation), still fresh
  *  - Maps `agent_state` + `tool_confirmation_pending`:
  *      * `authenticating` | `initializing` | `error` -> `activity: "unknown"` (NEVER `idle-at-prompt`)
  *      * `idle` + `!tool_confirmation_pending` -> `activity: "idle-at-prompt", needsInput: { count: 0, reason: null }`
  *      * `idle` + `tool_confirmation_pending` -> `activity: "unknown", needsInput: { count: 1, reason: "permission_prompt" }`
  *      * `working` | `tool_use` | `reviewing` -> `activity: "working"` + `needsInput` from `tool_confirmation_pending`
  *  - Reconciles dropped/timed-out `PermissionPromptCleared` (and rising `PermissionPromptConfirmed`)
- *    edges into `AgentActivityStore` without ever disturbing `elicitation_dialog` (`ask_question`).
+ *    edges through the ingested-hook path without ever disturbing `elicitation_dialog` (`ask_question`).
  */
 export function readAntigravitySelfReportEvidence(
   input: AntigravitySelfReportInput,
@@ -191,26 +248,14 @@ export function readAntigravitySelfReportEvidence(
   const nowMs = (input.now ?? (() => new Date()))().getTime();
   const freshnessMs = input.freshnessMs ?? FRESHNESS_THRESHOLD_MS;
 
-  // Reject when the caller explicitly found no live process.
-  if (input.pid === null) return null;
-
-  // Verify identity verdict when supplied: mismatch or missing session invalidates self-report.
-  let verifiedPid: number | undefined = input.pid;
-  if (input.verdict && input.verdict.sessionName === input.sessionName) {
-    if (
-      input.verdict.verdict === "mismatch" ||
-      input.verdict.verdict === "pane_missing" ||
-      input.verdict.verdict === "binding_absent"
-    ) {
-      return null;
-    }
-    if (verifiedPid === undefined && input.verdict.verdict === "verified") {
-      verifiedPid = input.verdict.evidence.observedPid ?? input.verdict.evidence.observedPanePid ?? undefined;
-    }
-  }
-  if (verifiedPid !== undefined && !isAlive(verifiedPid)) {
-    return null;
-  }
+  const proven = input.process;
+  if (!proven || !input.currentGeneration) return null;
+  const startedSec = lstartToMinTs(proven.startedAt);
+  const startedMs = Date.parse(proven.startedAt);
+  if (startedSec === undefined && !Number.isFinite(startedMs)) return null;
+  if (input.verdict && input.verdict.sessionName === input.sessionName
+    && ["mismatch", "pane_missing", "binding_absent"].includes(input.verdict.verdict)) return null;
+  if (!isAlive(proven.pid)) return null;
 
   let sidecar: { ok: true; data: unknown } | { ok: false; reason?: string };
   try {
@@ -222,37 +267,28 @@ export function readAntigravitySelfReportEvidence(
 
   const meta = extractAntigravityObservedMetadata(sidecar.data);
   if (!meta || !meta.sampledAt) return null;
-  if (meta.sessionName && meta.sessionName !== input.sessionName) return null;
-
-  // Occupant generation verification against OPENRIG_OCCUPANT_GENERATION.
-  if (input.currentGeneration) {
-    if (!meta.occupantGeneration) return null;
-    if (
-      meta.occupantGeneration !== input.currentGeneration &&
-      input.isOccupantContinuedByAdoption?.(input.seatNodeId, meta.occupantGeneration) !== true
-    ) {
-      return null;
-    }
+  // Verified ownership: the sample names this session and the seat's current occupant.
+  if (meta.sessionName !== input.sessionName || !meta.occupantGeneration) return null;
+  if (
+    meta.occupantGeneration !== input.currentGeneration &&
+    input.isOccupantContinuedByAdoption?.(input.seatNodeId, meta.occupantGeneration) !== true
+  ) {
+    return null;
   }
 
   const sampledMs = Date.parse(meta.sampledAt);
   if (!Number.isFinite(sampledMs)) return null;
   if (nowMs - sampledMs > freshnessMs) return null;
 
-  if (input.processStartedAt) {
-    const startedSec = lstartToMinTs(input.processStartedAt);
-    const startedMs = Date.parse(input.processStartedAt);
-    const predates = startedSec !== undefined
-      ? Math.floor(sampledMs / 1000) < startedSec
-      : Number.isFinite(startedMs) && sampledMs < startedMs;
-    if (predates) return null;
-  }
+  const predates = startedSec !== undefined ? Math.floor(sampledMs / 1000) < startedSec : sampledMs < startedMs;
+  if (predates) return null;
 
-  // Reconcile dropped/timed-out statusLine edge relays into AgentActivityStore so
-  // `rig ps`, `rig send`, and the wake ladder immediately clear stale `needs_input`.
-  if (input.activityStore) {
+  // A dropped/timed-out statusLine edge relay leaves both the hook record (`rig ps`, `rig send`, the wake ladder) and
+  // the oracle's lifecycle evidence stale, so the missing edge is published to both.
+  if (input.activityStore && input.publishHookEdge) {
     reconcileAntigravityPermissionEdge({
       activityStore: input.activityStore,
+      publish: input.publishHookEdge,
       seatNodeId: input.seatNodeId,
       sessionName: input.sessionName,
       generation: meta.occupantGeneration,
@@ -322,10 +358,11 @@ export function readAntigravitySelfReportEvidence(
 }
 
 function reconcileAntigravityPermissionEdge(input: {
-  activityStore: Pick<AgentActivityStore, "getLatestForNode" | "recordHookEvent">;
+  activityStore: Pick<AgentActivityStore, "getLatestForNode" | "db">;
+  publish: (edge: AntigravityHookEdge) => void;
   seatNodeId: string;
   sessionName: string;
-  generation: string | null;
+  generation: string;
   sampledAt: string;
   sampledMs: number;
   toolConfirmationPending: boolean;
@@ -339,6 +376,13 @@ function reconcileAntigravityPermissionEdge(input: {
     });
     if (latest?.reason === "generation_mismatch") return;
     const latestAt = latest ? Date.parse(latest.eventAt ?? latest.sampledAt) : NaN;
+    const edge = {
+      runtime: ANTIGRAVITY_RUNTIME,
+      nodeId: input.seatNodeId,
+      sessionName: input.sessionName,
+      generation: input.generation,
+      occurredAt: input.sampledAt,
+    };
 
     // Falling edge dropped: latest hook is PermissionPromptConfirmed, sidecar is strictly newer
     // and reports tool_confirmation_pending === false. Never touches Notification(elicitation_dialog).
@@ -348,15 +392,9 @@ function reconcileAntigravityPermissionEdge(input: {
       Number.isFinite(latestAt) &&
       input.sampledMs > latestAt
     ) {
-      input.activityStore.recordHookEvent({
-        runtime: ANTIGRAVITY_RUNTIME,
-        nodeId: input.seatNodeId,
-        sessionName: input.sessionName,
-        generation: input.generation ?? latest.generation ?? null,
-        hookEvent: "PermissionPromptCleared",
-        subtype: "statusline_reconciled",
-        occurredAt: input.sampledAt,
-      });
+      input.publish({ ...edge, hookEvent: "PermissionPromptCleared", subtype: "statusline_reconciled" });
+      const question = antigravityElicitationAfterClear(input.activityStore, edge);
+      if (question) input.publish(question);
       return;
     }
 
@@ -368,15 +406,7 @@ function reconcileAntigravityPermissionEdge(input: {
       !(latest?.rawEvent === "Notification" && latest.rawSubtype === "elicitation_dialog") &&
       (!latest || !Number.isFinite(latestAt) || input.sampledMs > latestAt)
     ) {
-      input.activityStore.recordHookEvent({
-        runtime: ANTIGRAVITY_RUNTIME,
-        nodeId: input.seatNodeId,
-        sessionName: input.sessionName,
-        generation: input.generation ?? latest?.generation ?? null,
-        hookEvent: "PermissionPromptConfirmed",
-        subtype: "statusline_reconciled",
-        occurredAt: input.sampledAt,
-      });
+      input.publish({ ...edge, hookEvent: "PermissionPromptConfirmed", subtype: "statusline_reconciled" });
     }
   } catch {
     // Best-effort reconciliation never breaks self-report reading.
@@ -402,12 +432,46 @@ export function isAntigravityCrossRuntimeHook(body: Record<string, unknown>): bo
   return false;
 }
 
+const FENCE_DETAILS: Record<Exclude<ReturnType<typeof launchFenceVerdict>, { ok: true }>["code"] | "fence_unreadable", string> = {
+  fence_pending: "This seat's Antigravity is being relaunched in place; its new process isn't published yet, so the seat keeps its resume target.",
+  fence_unobserved: "The process table couldn't show which Antigravity ran this hook, so the seat keeps its resume target.",
+  unproven_process: "This hook named no process, so it can't be tied to the seat's current Antigravity launch.",
+  retired_process: "This hook's Antigravity isn't the seat's current launch (an earlier process of the same occupant).",
+  fence_unreadable: "The seat's launch fence couldn't be read, so the seat keeps its resume target.",
+};
+
+/**
+ * An in-place restart keeps the occupant generation, so only the launch fence tells a delayed hook of the stopped
+ * process from the replacement's own. Null when the seat is unfenced or the hook's nearest `agy` is the published one.
+ */
+async function antigravityFenceRefusal(
+  sessionRegistry: SessionRegistry,
+  nodeId: string,
+  body: Record<string, unknown>,
+  listProcesses: NativeProcessLister = listNativeProcessesOrThrow,
+): Promise<{ code: keyof typeof FENCE_DETAILS; retry: boolean; detail: string } | null> {
+  const refuse = (code: keyof typeof FENCE_DETAILS, retry: boolean) => ({ code, retry, detail: FENCE_DETAILS[code] });
+  try {
+    if (!sessionRegistry.launchFence(nodeId)) return null;
+    const hookPid = hookPidOf(body);
+    let nearest: AntigravityProcessIdentity | null | undefined;
+    if (hookPid !== null) {
+      try { nearest = nearestAntigravityIn(await listProcesses(), hookPid); } catch { nearest = undefined; }
+    }
+    // The fence is read again after the await: a restart that began meanwhile refuses this hook.
+    const verdict = launchFenceVerdict(sessionRegistry.launchFence(nodeId), hookPid, nearest);
+    return verdict.ok ? null : refuse(verdict.code, verdict.retry);
+  } catch {
+    return refuse("fence_unreadable", true);
+  }
+}
+
 /**
  * Handle `eventFamily === "session_identity"` for an Antigravity seat in `/api/activity/hooks`.
- * Enforces runtime match, session match, cross-runtime filtering, occupant-generation gate,
+ * Enforces runtime match, session match, cross-runtime filtering, the launch fence, the occupant-generation gate,
  * and strict UUID validation before persisting `antigravity_id`.
  */
-export function handleAntigravitySessionIdentity(input: {
+export async function handleAntigravitySessionIdentity(input: {
   c: Context;
   body: Record<string, unknown>;
   sessionId: string;
@@ -422,7 +486,8 @@ export function handleAntigravitySessionIdentity(input: {
   };
   sessionRegistry: SessionRegistry;
   eventBus: EventBus;
-}): Response {
+  listProcesses?: NativeProcessLister;
+}): Promise<Response> {
   const { c, body, sessionId, sessionName, runtime, resolved, sessionRegistry, eventBus } = input;
   if (sessionName !== resolved.sessionName) {
     return c.json(
@@ -447,6 +512,12 @@ export function handleAntigravitySessionIdentity(input: {
     });
   }
 
+  const fenced = await antigravityFenceRefusal(sessionRegistry, resolved.nodeId, body, input.listProcesses);
+  if (fenced) {
+    return c.json({ ok: true, sessionId, provenance: "hook", tokenPersisted: false, code: fenced.code, retry: fenced.retry, detail: fenced.detail });
+  }
+
+  // Synchronous from here to the write, so nothing can fence the seat or replace its occupant in between.
   const generation = typeof body.generation === "string" && body.generation.trim().length > 0 ? body.generation.trim() : null;
   if (generation) {
     let generationMismatch = false;

@@ -12,7 +12,7 @@ import type { HarnessLaunchResult, NodeBinding } from "../domain/runtime-adapter
 import type { PersistedEvent, RigEvent } from "../domain/types.js";
 import type { AppliedLaunchObservation } from "../domain/permission-drift.js";
 import { AppliedLaunchObservationStore } from "../domain/applied-launch-observation-store.js";
-import { listNativeProcesses, type NativeProcessLister, type NativeProcessRow } from "../domain/native-process-lineage.js";
+import { listNativeProcessesOrThrow, type NativeProcessLister, type NativeProcessRow } from "../domain/native-process-lineage.js";
 import { isShellForeground } from "../domain/shell-classifier.js";
 import { terminatePaneInPlace, waitPaneDead, type PaneCutoverTiming } from "../domain/pane-cutover.js";
 import {
@@ -36,9 +36,16 @@ import {
   isValidAntigravityUuid,
   verifyAntigravitySidecarForProcess,
   type AntigravitySidecar,
+  type AntigravitySidecarVerification,
 } from "./antigravity-launch.js";
 import { verifyAntigravityResumeTarget } from "./antigravity-resume.js";
 import { classifyAntigravityPaneActivity } from "./antigravity-pane-classifier.js";
+import {
+  proveAntigravityPaneProcess,
+  sameAntigravityProcess,
+  selectForegroundAntigravityProcess,
+  type AntigravityProcessRejection,
+} from "./antigravity-process-proof.js";
 
 export interface PreparedAntigravityRestart {
   command: string;
@@ -52,7 +59,7 @@ export interface PreparedAntigravityRestart {
 export interface InPlaceAntigravityLauncher {
   prepareRestart(
     binding: NodeBinding,
-    opts: { conversationId: string; preview?: boolean },
+    opts: { conversationId: string; preview?: boolean; /** The shell that will run the relaunch; the pane's foreground is still `agy`. */ launchShell?: string },
   ): Promise<({ ok: true } & PreparedAntigravityRestart) | { ok: false; error: string }>;
   sendRestartCommand(
     binding: NodeBinding,
@@ -194,16 +201,32 @@ const NOT_VERIFIED = [
 const FENCE_PENDING_STEP =
   "Until OpenRig next launches Antigravity in this seat, its launch fence stays pending. Relaunching the seat through OpenRig lifts it.";
 
+/** Everything that says whether `agy` may be stopped now: the arbitrated activity, the screen, and its own report. */
+interface IdleEvidence {
+  activity: AntigravityRestartReport["activity"];
+  paneCheck: AntigravityRestartReport["paneCheck"];
+  sidecar: AntigravitySidecar | null;
+  sidecarCheck: AntigravitySidecarVerification;
+}
+
 interface ObservedAntigravity {
   report: AntigravityRestartReport;
-  agyProcess: NativeProcessRow;
+  agyProcess: NativeProcessRow & { startedAt: string };
   chain: NativeProcessRow[];
   panePid: number;
   priorRemainOnExit: string | null;
-  previewLaunch: PreparedAntigravityRestart;
-  sidecar: AntigravitySidecar | null;
-  sidecarIdleVerified: boolean;
+  launchShell: string;
+  idle: IdleEvidence;
 }
+
+const PROCESS_REJECTIONS: Record<AntigravityProcessRejection, string> = {
+  pane_root_missing: "The pane's root process isn't in the process table.",
+  no_agy_process: "No live agy process was found in the seat's bound pane.",
+  agy_not_foreground: "agy is running in the background of the seat's bound pane, not in its foreground.",
+  agy_suspended: "agy is suspended in the seat's bound pane.",
+  ambiguous_agy_processes: "More than one foreground agy process is running in the seat's bound pane.",
+  agy_start_time_unreadable: "The agy process's start time could not be read, so its identity can't be proven.",
+};
 
 interface RestartProgress {
   stage: string;
@@ -223,7 +246,7 @@ export class AntigravityInPlaceRestart {
       timeoutMs: deps.timing?.timeoutMs ?? 5_000,
       sleep: deps.timing?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
     };
-    this.listProcesses = deps.listProcesses ?? listNativeProcesses;
+    this.listProcesses = deps.listProcesses ?? listNativeProcessesOrThrow;
     this.now = deps.now ?? (() => new Date());
     this.daemonStartedAt = deps.daemonStartedAt ?? new Date(Date.now() - process.uptime() * 1000);
   }
@@ -275,7 +298,7 @@ export class AntigravityInPlaceRestart {
     }
 
     // Strict idle / no-prompt / no-draft check before stopping anything.
-    const idleRefusal = this.checkIdleForCutover(observed);
+    const idleRefusal = this.checkIdleForCutover(observed.idle);
     if (idleRefusal) {
       return {
         ok: false,
@@ -284,7 +307,7 @@ export class AntigravityInPlaceRestart {
         detail: {
           activity: report.activity,
           paneCheck: report.paneCheck,
-          sidecarIdleVerified: observed.sidecarIdleVerified,
+          sidecarIdleVerified: observed.idle.sidecarCheck.ready,
         },
         message: `${idleRefusal}; nothing was stopped.`,
       };
@@ -460,8 +483,8 @@ export class AntigravityInPlaceRestart {
     };
   }
 
-  private checkIdleForCutover(observed: ObservedAntigravity): string | null {
-    const { activity, paneCheck } = observed.report;
+  /** Null only when the seat is proven idle twice over: an empty, readable composer AND a verified matching idle sidecar. */
+  private checkIdleForCutover({ activity, paneCheck, sidecar, sidecarCheck }: IdleEvidence): string | null {
     if (activity.state === "needs_input" || (activity.needsInput ?? 0) > 0) {
       return `Seat is waiting for input (${activity.detail})`;
     }
@@ -476,16 +499,79 @@ export class AntigravityInPlaceRestart {
     if (paneCheck.state === "agent_active") {
       return `Pane shows active work (${paneCheck.reason})`;
     }
-    if (observed.sidecar?.tool_confirmation_pending === true) {
+    if (paneCheck.state !== "agent_idle") {
+      return `The pane could not be read as an empty composer (${paneCheck.reason})`;
+    }
+    if (sidecar?.tool_confirmation_pending === true) {
       return "Antigravity statusLine reports tool_confirmation_pending=true";
     }
-    if (observed.sidecar?.agent_state && observed.sidecar.agent_state !== "idle") {
-      return `Antigravity statusLine reports agent_state="${observed.sidecar.agent_state}"`;
-    }
-    if (paneCheck.state !== "agent_idle" && !observed.sidecarIdleVerified) {
-      return `Seat could not be verified idle (pane=${paneCheck.state}/${paneCheck.reason}, sidecar idle unverified)`;
+    if (!sidecarCheck.ok || !sidecarCheck.ready) {
+      return `Antigravity's own idle report could not be verified for this process and conversation (${sidecarCheck.reason ?? "not ready"})`;
     }
     return null;
+  }
+
+  private async readIdleEvidence(input: {
+    target: AntigravityRestartTarget;
+    pane: string;
+    process: { startedAt: string };
+    generation: string | null;
+    conversationId: string;
+  }): Promise<IdleEvidence> {
+    const { target, conversationId, generation } = input;
+    const paneText = await this.deps.tmux.capturePaneContent(input.pane, 40).catch(() => null);
+    const paneCheck = paneText !== null
+      ? classifyAntigravityPaneActivity(paneText)
+      : { state: "unknown" as const, reason: "capture_unavailable", evidence: null };
+    const sidecar = this.deps.antigravity.readSidecar(target.sessionName);
+    return {
+      activity: describeActivity(this.deps.activity?.getSeatState(target.seat.nodeId) ?? null),
+      paneCheck,
+      sidecar,
+      sidecarCheck: verifyAntigravitySidecarForProcess(sidecar, {
+        sessionName: target.sessionName,
+        generation,
+        processStartedAt: input.process.startedAt,
+        expectedConversationId: conversationId,
+      }),
+    };
+  }
+
+  private resumeTargetProblem(target: AntigravityRestartTarget, conversationId: string): string | null {
+    const check = verifyAntigravityResumeTarget({
+      conversationId,
+      cwd: target.binding.cwd,
+      homeDir: this.deps.homeDir ?? this.deps.antigravity.homeDir,
+    });
+    return check.ok ? null : check.message;
+  }
+
+  /**
+   * The last look before a signal, after every await that prepared the relaunch: the same foreground process, the same
+   * stored conversation, still idle with an empty composer, and a conversation DB that can still be resumed here.
+   */
+  private async recheckBeforeStop(
+    target: AntigravityRestartTarget,
+    observed: ObservedAntigravity,
+    generation: string | null,
+  ): Promise<string | null> {
+    const conversationId = observed.report.conversation.requested;
+    const pane = observed.report.pane;
+    const idle = this.checkIdleForCutover(await this.readIdleEvidence({
+      target, pane, process: observed.agyProcess, generation, conversationId,
+    }));
+    if (idle) return idle;
+    const proof = await proveAntigravityPaneProcess({
+      target: pane, tmux: this.deps.tmux, listProcesses: this.listProcesses, expectedPanePid: observed.panePid,
+    });
+    if (!proof.ok || !sameAntigravityProcess(proof.process, observed.agyProcess)) {
+      return `The pane's agy process is no longer the one planned for (${proof.ok ? "process_changed" : proof.reason})`;
+    }
+    if (this.readStoredConversationId(target.sessionId) !== conversationId) return "The seat's stored conversation changed";
+    if ((this.deps.sessionRegistry.currentOccupantTenure(target.seat.nodeId)?.generationUuid ?? null) !== generation) {
+      return "The seat's occupant changed";
+    }
+    return this.resumeTargetProblem(target, conversationId);
   }
 
   private async restart(
@@ -503,7 +589,7 @@ export class AntigravityInPlaceRestart {
       : target.binding;
 
     progress.stage = "prepare";
-    const built = await this.deps.antigravity.prepareRestart(binding, { conversationId, preview: false });
+    const built = await this.deps.antigravity.prepareRestart(binding, { conversationId, preview: false, launchShell: observed.launchShell });
     if (!built.ok) {
       return {
         ...report,
@@ -527,10 +613,24 @@ export class AntigravityInPlaceRestart {
 
     let launched: HarnessLaunchResult;
     let held: AntigravityRestartReport["paneHeld"];
+    const notStopped = (why: string, extra: Partial<AntigravityRestartReport> = {}): AntigravityRestartReport => ({
+      ...baseReport, ...extra, outcome: "not_started", message: `Nothing was stopped: ${why}.`,
+    });
+    // The old process is gone and the conversation can no longer be resumed here: relaunching would start another one.
+    const notRelaunched = (why: string): AntigravityRestartReport => ({
+      ...baseReport,
+      outcome: "incomplete",
+      recoveryCommand,
+      ...(held ? { paneHeld: held } : {}),
+      remainingStep: `Repair the conversation's resume target, then resume it in the pane (rig capture ${target.sessionName}).`,
+      message: `The original Antigravity exited, but nothing was relaunched: ${why}`,
+    });
 
     if (report.paneShape === "shell_backed") {
       progress.stage = "stop";
-      this.enterFence(target.seat.nodeId, progress, generation);
+      const blocked = await this.recheckBeforeStop(target, observed, generation)
+        ?? this.enterFence(target.seat.nodeId, progress, generation);
+      if (blocked) return notStopped(blocked);
       const stop = await this.stopUnderShell(pane, panePid, agyProcess);
       if (stop.state !== "stopped") {
         if (stop.state === "running") {
@@ -551,6 +651,8 @@ export class AntigravityInPlaceRestart {
       baseReport.stop = { path: stop.path, detail: stop.detail };
 
       progress.stage = "relaunch";
+      const unresumable = this.resumeTargetProblem(target, conversationId);
+      if (unresumable) return notRelaunched(unresumable);
       launched = await this.deps.antigravity.sendRestartCommand(binding, built.command, {
         conversationId,
         appliedLaunch: built.appliedLaunch,
@@ -560,17 +662,19 @@ export class AntigravityInPlaceRestart {
       progress.stage = "pane hold";
       const set = await this.deps.tmux.setRemainOnExit(pane, true);
       const readBack = await this.deps.tmux.getPaneLocalOption(pane, "remain-on-exit");
-      if (readBack !== "on") {
+      const releaseHold = async (why: string) => {
         const undo = readBack !== observed.priorRemainOnExit
           ? await this.deps.tmux.restorePaneOption(pane, "remain-on-exit", observed.priorRemainOnExit)
           : { ok: true as const };
+        if (undo.ok) progress.paneHeld = undefined;
+        return notStopped(why, undo.ok ? {} : {
+          ...(held ? { paneHeld: held } : {}),
+          warnings: [...warnings, `remain-on-exit could not be restored: ${undo.message}`],
+        });
+      };
+      if (readBack !== "on") {
         const why = !set.ok ? set.message : readBack === undefined ? "setting could not be read back" : `reads back as ${readBack ?? "unset"}`;
-        return {
-          ...baseReport,
-          outcome: "not_started",
-          ...(undo.ok ? {} : { warnings: [...warnings, `remain-on-exit could not be restored: ${undo.message}`] }),
-          message: `Nothing was stopped: pane could not be held with remain-on-exit (${why}).`,
-        };
+        return releaseHold(`pane could not be held with remain-on-exit (${why})`);
       }
       held = {
         option: "remain-on-exit",
@@ -581,7 +685,9 @@ export class AntigravityInPlaceRestart {
       progress.paneHeld = held;
 
       progress.stage = "stop";
-      this.enterFence(target.seat.nodeId, progress, generation);
+      const blocked = await this.recheckBeforeStop(target, observed, generation)
+        ?? this.enterFence(target.seat.nodeId, progress, generation);
+      if (blocked) return releaseHold(blocked);
       const terminated = await terminatePaneInPlace(this.deps.tmux, pane, this.timing, "Antigravity");
       if (!terminated.ok) {
         return this.afterFailedStop(baseReport, observed.chain, held, recoveryCommand, terminated.message);
@@ -599,6 +705,8 @@ export class AntigravityInPlaceRestart {
       }
 
       progress.stage = "respawn";
+      const unresumable = this.resumeTargetProblem(target, conversationId);
+      if (unresumable) return notRelaunched(unresumable);
       const respawned = await this.deps.tmux.respawnPane(pane, built.command, {
         cwd: binding.cwd,
         groupSeatOf: target.seat.nodeId,
@@ -660,18 +768,16 @@ export class AntigravityInPlaceRestart {
     oldProcess: NativeProcessRow,
     generation: string | null,
   ): Promise<AntigravityRestartReport> {
-    const panePid = await this.deps.tmux.getPanePid(report.pane).catch(() => null);
-    const rows = await Promise.resolve().then(() => this.listProcesses()).catch(() => [] as NativeProcessRow[]);
-    const newProc = panePid !== null ? findAntigravityProcessInPane(rows, panePid) : undefined;
-
-    if (!newProc) {
+    const proof = await proveAntigravityPaneProcess({ target: report.pane, tmux: this.deps.tmux, listProcesses: this.listProcesses });
+    if (!proof.ok) {
       return {
         ...report,
         outcome: "incomplete",
-        message: "Antigravity relaunch reported ready, but no live agy process was observed in the bound pane afterwards.",
+        message: `Antigravity relaunch reported ready, but the bound pane's agy process could not be proven afterwards (${proof.reason}).`,
       };
     }
-    if (newProc.pid === oldProcess.pid && (newProc.startedAt ?? null) === (oldProcess.startedAt ?? null)) {
+    const newProc = proof.process;
+    if (sameAntigravityProcess(newProc, oldProcess)) {
       return {
         ...report,
         outcome: "incomplete",
@@ -695,19 +801,19 @@ export class AntigravityInPlaceRestart {
       };
     }
 
-    if (generation) {
-      try {
-        this.deps.sessionRegistry.recordResumeLaunchProcess(target.sessionId, report.conversation.requested, {
-          pid: newProc.pid,
-          startedAt: newProc.startedAt ?? this.now().toISOString(),
-        });
-      } catch {
-        // Non-fatal if fence state was not entered.
-      }
+    let warnings = report.warnings;
+    try {
+      this.deps.sessionRegistry.recordResumeLaunchProcess(target.sessionId, report.conversation.requested, {
+        pid: newProc.pid,
+        startedAt: newProc.startedAt,
+      });
+    } catch (error) {
+      warnings = [...warnings, `The replacement process could not be published for the launch fence (${(error as Error).message}). ${FENCE_PENDING_STEP}`];
     }
 
     return {
       ...report,
+      warnings,
       outcome: "restarted",
       conversation: { ...report.conversation, observed: sidecarCheck.conversationId },
       newProcess: { pid: newProc.pid, startedAt: newProc.startedAt ?? null },
@@ -715,12 +821,20 @@ export class AntigravityInPlaceRestart {
     };
   }
 
-  private enterFence(nodeId: string, progress: RestartProgress, generation: string | null): void {
-    if (!generation) return;
+  /**
+   * Fence the seat for its next process, or say why it couldn't be: without a recorded pending fence, a delayed hook of
+   * the old process could overwrite the conversation this restart resumes, so nothing may be stopped.
+   */
+  private enterFence(nodeId: string, progress: RestartProgress, generation: string | null): string | null {
     try {
-      progress.fence = this.deps.sessionRegistry.enterLaunchFence(nodeId, generation);
-    } catch {
-      // Unreadable fence ledger: continue without blocking restart.
+      const before = this.deps.sessionRegistry.enterLaunchFence(nodeId, generation);
+      if (!before) return "the seat's launch fence is unavailable in this database";
+      progress.fence = before;
+      return this.deps.sessionRegistry.launchFence(nodeId)?.state === "pending"
+        ? null
+        : "the seat's launch fence did not read back as pending";
+    } catch (error) {
+      return `the seat's launch fence could not be recorded (${error instanceof Error ? error.message : String(error)})`;
     }
   }
 
@@ -733,18 +847,15 @@ export class AntigravityInPlaceRestart {
     | { state: "running" | "unknown" }
   > {
     const deadlineAfter = () => this.now().getTime() + this.timing.timeoutMs;
-    const isGoneAndShellBack = async (): Promise<"stopped" | "running" | "unknown"> => {
+    // `exiting`: the process is gone but its shell isn't back yet. It is never "still running", and never signalled again.
+    const isGoneAndShellBack = async (): Promise<"stopped" | "running" | "exiting" | "unknown"> => {
       try {
         const rows = await this.listProcesses();
-        const stillThere = rows.some(
-          (row) => row.pid === agyProcess.pid && (row.startedAt ?? null) === (agyProcess.startedAt ?? null),
-        );
-        if (stillThere) return "running";
+        if (rows.some((row) => sameAntigravityProcess(row, agyProcess))) return "running";
         const currentPanePid = await this.deps.tmux.getPanePid(pane);
         if (currentPanePid !== panePid) return "unknown";
         const cmd = await this.deps.tmux.getPaneCommand(pane);
-        if (cmd && isShellForeground(cmd)) return "stopped";
-        return "running";
+        return cmd && isShellForeground(cmd) ? "stopped" : "exiting";
       } catch {
         return "unknown";
       }
@@ -762,7 +873,12 @@ export class AntigravityInPlaceRestart {
       await this.timing.sleep(this.timing.pollMs);
     }
 
-    // Fallback SIGKILL after timeout.
+    // Fallback SIGKILL after timeout, only while the PID is still this process: one that exited may have been reused.
+    const beforeKill = await isGoneAndShellBack();
+    if (beforeKill === "stopped") {
+      return { state: "stopped", path: "graceful", detail: `agy process ${agyProcess.pid} exited after SIGTERM and shell returned.` };
+    }
+    if (beforeKill !== "running") return { state: "unknown" };
     await this.deps.tmux.signalPid(agyProcess.pid, "KILL").catch(() => ({ ok: false as const }));
     end = deadlineAfter();
     while (this.now().getTime() < end) {
@@ -777,7 +893,7 @@ export class AntigravityInPlaceRestart {
     const finalCheck = await isGoneAndShellBack();
     return finalCheck === "stopped"
       ? { state: "stopped", path: "forced", detail: `agy process ${agyProcess.pid} exited after SIGKILL fallback and shell returned.` }
-      : { state: finalCheck };
+      : { state: finalCheck === "running" ? "running" : "unknown" };
   }
 
   private async afterFailedStop(
@@ -881,14 +997,16 @@ export class AntigravityInPlaceRestart {
       };
     }
 
-    const agyProcess = findAntigravityProcessInPane(rows, panePid);
-    if (!agyProcess) {
+    const selected = selectForegroundAntigravityProcess(rows, panePid);
+    if (!selected.ok) {
       return {
         ok: false,
         code: "resume_binding_unverified",
-        message: "No live agy process was found in the seat's bound pane. Nothing was stopped.",
+        detail: { process: selected.reason },
+        message: `${PROCESS_REJECTIONS[selected.reason]} Nothing was stopped.`,
       };
     }
+    const agyProcess = selected.process;
 
     const byPid = new Map(rows.map((r) => [r.pid, r]));
     const root = byPid.get(panePid);
@@ -920,7 +1038,8 @@ export class AntigravityInPlaceRestart {
       priorRemainOnExit = prior;
     }
 
-    const preview = await this.deps.antigravity.prepareRestart(binding, { conversationId, preview: true });
+    const launchShell = paneShape === "shell_backed" ? executableBase(root!) : ((await this.deps.tmux.getDefaultShell?.()) ?? "/bin/sh");
+    const preview = await this.deps.antigravity.prepareRestart(binding, { conversationId, preview: true, launchShell });
     if (!preview.ok) {
       return {
         ok: false,
@@ -929,22 +1048,8 @@ export class AntigravityInPlaceRestart {
       };
     }
 
-    const paneText = await this.deps.tmux.capturePaneContent(pane, 40).catch(() => null);
-    const paneCheck = paneText !== null
-      ? classifyAntigravityPaneActivity(paneText)
-      : { state: "unknown" as const, reason: "capture_unavailable", evidence: null };
-
-    const arbitrated = this.deps.activity?.getSeatState(seat.nodeId) ?? null;
-    const activity = describeActivity(arbitrated);
-
     const generation = this.deps.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid ?? null;
-    const sidecar = this.deps.antigravity.readSidecar(sessionName);
-    const sidecarVerify = verifyAntigravitySidecarForProcess(sidecar, {
-      sessionName,
-      generation,
-      processStartedAt: agyProcess.startedAt ?? null,
-      expectedConversationId: conversationId,
-    });
+    const idle = await this.readIdleEvidence({ target, pane, process: agyProcess, generation, conversationId });
 
     const chain = viaLaunchScript && parent ? [agyProcess, parent] : [agyProcess];
     const childProcesses = descendants(rows, agyProcess.pid, chain).map((row) => ({
@@ -999,14 +1104,14 @@ export class AntigravityInPlaceRestart {
         launchPosture: binding.launchPosture ?? null,
         wrapper: binding.launchWrapper ? [...binding.launchWrapper] : null,
       },
-      activity,
-      paneCheck,
+      activity: idle.activity,
+      paneCheck: idle.paneCheck,
       childProcesses,
       oldProcess: { pid: agyProcess.pid, startedAt: agyProcess.startedAt ?? null },
       ...(history.staleRestart ? { staleRestart: history.staleRestart } : {}),
       ...(history.lastRestart ? { lastRestart: history.lastRestart } : {}),
       recoveryCommand: preview.core || `${shellQuote("agy")} --no-server --agent ${shellQuote(preview.agentName)} --conversation ${shellQuote(conversationId)}`,
-      couldNotSee: paneText === null ? ["pane text could not be captured"] : [],
+      couldNotSee: idle.paneCheck.reason === "capture_unavailable" ? ["pane text could not be captured"] : [],
       notVerified: [...NOT_VERIFIED],
       warnings: [...preview.warnings],
     };
@@ -1017,9 +1122,8 @@ export class AntigravityInPlaceRestart {
       chain,
       panePid,
       priorRemainOnExit,
-      previewLaunch: preview,
-      sidecar,
-      sidecarIdleVerified: sidecarVerify.ok && sidecarVerify.ready && sidecar?.tool_confirmation_pending !== true,
+      launchShell,
+      idle,
     };
   }
 

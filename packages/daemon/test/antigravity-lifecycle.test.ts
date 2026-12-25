@@ -159,16 +159,16 @@ describe("Antigravity full seat lifecycle: in-place restart, effort, readiness, 
       const listProcesses = vi.fn(async () => {
         if (phase === "old") {
           return [
-            { pid: 1000, ppid: 1, command: "-zsh", executableName: "zsh" },
-            { pid: 1001, ppid: 1000, command: "agy --no-server --agent openrig-lead", executableName: "agy", startedAt: oldStartedAt },
+            { pid: 1000, ppid: 1, pgid: 1000, tpgid: 1001, command: "-zsh", executableName: "zsh" },
+            { pid: 1001, ppid: 1000, pgid: 1001, tpgid: 1001, command: "agy --no-server --agent openrig-lead", executableName: "agy", startedAt: oldStartedAt },
           ];
         }
         if (phase === "shell") {
-          return [{ pid: 1000, ppid: 1, command: "-zsh", executableName: "zsh" }];
+          return [{ pid: 1000, ppid: 1, pgid: 1000, tpgid: 1000, command: "-zsh", executableName: "zsh" }];
         }
         return [
-          { pid: 1000, ppid: 1, command: "-zsh", executableName: "zsh" },
-          { pid: 2002, ppid: 1000, command: "agy --no-server --agent openrig-lead --conversation " + CONV_ID, executableName: "agy", startedAt: newStartedAt },
+          { pid: 1000, ppid: 1, pgid: 1000, tpgid: 2002, command: "-zsh", executableName: "zsh" },
+          { pid: 2002, ppid: 1000, pgid: 2002, tpgid: 2002, command: "agy --no-server --agent openrig-lead --conversation " + CONV_ID, executableName: "agy", startedAt: newStartedAt },
         ];
       });
 
@@ -384,8 +384,8 @@ describe("Antigravity full seat lifecycle: in-place restart, effort, readiness, 
         },
         listProcesses: vi.fn(async () =>
           respawned
-            ? [{ pid: 2005, ppid: 1, command: "agy --no-server --agent openrig-lead", executableName: "agy", startedAt: newStartedAt }]
-            : [{ pid: 1005, ppid: 1, command: "agy --no-server --agent openrig-lead", executableName: "agy", startedAt: oldStartedAt }],
+            ? [{ pid: 2005, ppid: 1, pgid: 2005, tpgid: 2005, command: "agy --no-server --agent openrig-lead", executableName: "agy", startedAt: newStartedAt }]
+            : [{ pid: 1005, ppid: 1, pgid: 1005, tpgid: 1005, command: "agy --no-server --agent openrig-lead", executableName: "agy", startedAt: oldStartedAt }],
         ),
         timing: { pollMs: 5, timeoutMs: 100, sleep: async () => {} },
         now: () => new Date(nowMs),
@@ -466,8 +466,8 @@ describe("Antigravity full seat lifecycle: in-place restart, effort, readiness, 
           getPanePid: vi.fn(async () => 1000),
         } as never,
         listProcesses: async () => [
-          { pid: 1000, ppid: 1, command: "-zsh", executableName: "zsh" },
-          { pid: 1001, ppid: 1000, command: "agy --no-server --model gemini-4-neon --effort xhigh", executableName: "agy", startedAt: processStart },
+          { pid: 1000, ppid: 1, pgid: 1000, tpgid: 1001, command: "-zsh", executableName: "zsh" },
+          { pid: 1001, ppid: 1000, pgid: 1001, tpgid: 1001, command: "agy --no-server --model gemini-4-neon --effort xhigh", executableName: "agy", startedAt: processStart },
         ],
         transcripts: {
           readSidecar: store.readSidecar.bind(store),

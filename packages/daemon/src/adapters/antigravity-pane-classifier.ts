@@ -15,9 +15,9 @@ import type { TmuxAdapter } from "./tmux.js";
 import type { ComposerInput, ComposerSnapshot } from "../domain/composer-prompts.js";
 import { COMPOSER_COLLAPSED_PASTE_PATTERN } from "../domain/composer-prompts.js";
 import type { InputBoxAnnotation, InputBoxSpan, PaneActivityClassification } from "../domain/session-transport.js";
-import { listNativeProcesses, type NativeProcessLister, type NativeProcessRow } from "../domain/native-process-lineage.js";
+import type { NativeProcessLister, NativeProcessRow } from "../domain/native-process-lineage.js";
 import { isShellForeground } from "../domain/shell-classifier.js";
-import { findAntigravityProcessInPane } from "./antigravity-launch.js";
+import { proveAntigravityPaneProcess, type AntigravityPaneProof } from "./antigravity-process-proof.js";
 
 export type AntigravityPromptKind =
   | "command_approval"
@@ -773,6 +773,25 @@ export function inspectAntigravityComposerInput(snapshot: ComposerSnapshot | nul
 }
 
 /**
+ * What a deliberate override would type into, read under the delivery lease: a native approval/question/trust menu, or
+ * the composer. A card quoted above a composer that holds a draft is not a menu: typing there would join the draft.
+ */
+export function inspectAntigravityOverrideTarget(
+  snapshot: ComposerSnapshot | null,
+): { target: "menu"; card: AntigravityPromptCard } | { target: "composer"; input: ComposerInput } {
+  const input = inspectAntigravityComposerInput(snapshot);
+  if (!snapshot || input.unknownReason !== "active_prompt_card") return { target: "composer", input };
+  const plainLines = stripAntigravityAnsi(snapshot.screen).replace(/\r\n/g, "\n").split("\n");
+  const card = detectAntigravityPromptCard(plainLines.join("\n"));
+  const composer = locateAntigravityComposer(plainLines);
+  if (!card) return { target: "composer", input };
+  if (composer && !composer.emptyOrPlaceholder && card.endLine < composer.firstRow) {
+    return { target: "composer", input: { ...input, state: "text", rows: composer.rows, unknownReason: undefined } };
+  }
+  return { target: "menu", card };
+}
+
+/**
  * Annotate an Antigravity seat's live input box for `transport.draft_delivery = refuse`
  * and `preserveInput` guards, mirroring `annotateInputBox`.
  */
@@ -901,14 +920,11 @@ export function annotateAntigravityInputBox(
 
 export type AntigravityForegroundVerification =
   | { ok: true; panePid: number; process: NativeProcessRow }
-  | {
-      ok: false;
-      reason: "pane_pid_unavailable" | "process_table_unavailable" | "pane_pid_changed" | "shell_foreground" | "no_agy_process";
-      paneCommand?: string | null;
-    };
+  | { ok: false; reason: Extract<AntigravityPaneProof, { ok: false }>["reason"] | "shell_foreground"; paneCommand?: string | null };
 
 /**
- * Verify a live, non-zombie `agy` process is running in the bound tmux pane's process lineage.
+ * Verify the bound pane's unique live foreground `agy` through the shared proof, naming a foreground shell when that is
+ * what the pane shows instead.
  */
 export async function verifyAntigravityForegroundProcess(input: {
   target: string;
@@ -916,27 +932,14 @@ export async function verifyAntigravityForegroundProcess(input: {
   listProcesses?: NativeProcessLister;
   expectedPanePid?: number | null;
 }): Promise<AntigravityForegroundVerification> {
-  const panePid = await input.tmux.getPanePid(input.target).catch(() => null);
-  if (!panePid) return { ok: false, reason: "pane_pid_unavailable" };
-  if (input.expectedPanePid != null && panePid !== input.expectedPanePid) {
-    return { ok: false, reason: "pane_pid_changed" };
+  const proof = await proveAntigravityPaneProcess(input);
+  if (proof.ok) return { ok: true, panePid: proof.panePid, process: proof.process };
+  if (proof.reason === "pane_pid_unavailable" || proof.reason === "pane_pid_changed" || proof.reason === "process_table_unavailable") {
+    return { ok: false, reason: proof.reason };
   }
-
-  let rows: NativeProcessRow[];
-  try {
-    rows = await (input.listProcesses ?? listNativeProcesses)();
-  } catch {
-    return { ok: false, reason: "process_table_unavailable" };
-  }
-
-  const agyProc = findAntigravityProcessInPane(rows, panePid);
-  if (agyProc) {
-    return { ok: true, panePid, process: agyProc };
-  }
-
   const paneCommand = await input.tmux.getPaneCommand(input.target).catch(() => null);
-  if (paneCommand && isShellForeground(paneCommand)) {
+  if (proof.reason === "no_agy_process" && paneCommand && isShellForeground(paneCommand)) {
     return { ok: false, reason: "shell_foreground", paneCommand };
   }
-  return { ok: false, reason: "no_agy_process", paneCommand };
+  return { ok: false, reason: proof.reason, paneCommand };
 }

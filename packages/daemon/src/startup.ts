@@ -129,9 +129,9 @@ import { LegacyBundleSourceResolver as BundleSourceResolver } from "./domain/bun
 import { PodBundleSourceResolver } from "./domain/bundle-source-resolver.js";
 import { PsProjectionService } from "./domain/ps-projection.js";
 import { SeatActivityService } from "./domain/seat-activity-service.js";
-import { restoredRunnerHookEvidence, restoredUsageLimitEvidence } from "./routes/activity.js";
+import { publishRecordedHook, restoredRunnerHookEvidence, restoredUsageLimitEvidence } from "./routes/activity.js";
 import { readClaudeSelfReportEvidence, verifiedSelfReportPid, type SharedLegacyCollectorCheck } from "./adapters/claude-code-adapter.js";
-import { readAntigravitySelfReportEvidence } from "./domain/antigravity-activity.js";
+import { wireAntigravitySelfReport } from "./domain/antigravity-activity-wiring.js";
 import { replaceFile } from "./adapters/replace-file.js";
 import { stageCodexActivityRelay } from "./adapters/codex-activity-relay.js";
 import { SeatStructuralActivityService } from "./domain/seat-structural-activity-service.js";
@@ -765,7 +765,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const seatStructuralActivityService = new SeatStructuralActivityService(tmuxAdapter);
   const selfReportIdentities = new SeatIdentityStore(db);
   let antigravityContextUsageStore: import("./domain/context-usage-store.js").ContextUsageStore | null = null;
-  const seatActivityService = new SeatActivityService({
+  const antigravitySelfReport = wireAntigravitySelfReport({ db, tmux: tmuxAdapter, identities: selfReportIdentities, sessionRegistry: () => sessionRegistry,
+    activityStore: () => agentActivityStore, contextUsageStore: () => antigravityContextUsageStore, publish: (hook) => publishRecordedHook(seatActivityService, hook) });
+  const seatActivityService: SeatActivityService = new SeatActivityService({
     tmux: tmuxAdapter,
     structuralActivity: seatStructuralActivityService,
     defaultWindowSeconds: 3,
@@ -792,21 +794,9 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     eventBus,
     // S19 — the self-report rung (Claude pid.json / Antigravity statusLine sidecar),
     // consulted per sweep for seats whose declared inventory staffs it; unreadable = null.
+    prepareSelfReport: antigravitySelfReport.prepare,
     selfReportReader: (sessionName, seatNodeId) => {
-      const nodeRuntime = (db.prepare("SELECT runtime FROM nodes WHERE id = ?").get(seatNodeId) as { runtime: string | null } | undefined)?.runtime;
-      if (nodeRuntime === "antigravity") {
-        if (!antigravityContextUsageStore) return null;
-        return readAntigravitySelfReportEvidence({
-          sessionName,
-          seatNodeId,
-          readSidecar: (s) => antigravityContextUsageStore!.readSidecar(s),
-          sidecarPath: antigravityContextUsageStore.getSidecarPath(sessionName),
-          verdict: selfReportIdentities.getForNode(seatNodeId),
-          currentGeneration: sessionRegistry.currentOccupantTenure(seatNodeId)?.generationUuid ?? null,
-          isOccupantContinuedByAdoption: (n, g) => sessionRegistry.isOccupantContinuedByAdoption(n, g),
-          activityStore: agentActivityStore,
-        });
-      }
+      if (antigravitySelfReport.owns(seatNodeId)) return antigravitySelfReport.read(sessionName, seatNodeId);
       // The seat's own Claude config dir when it declares one, where its Claude writes pid.json.
       const sessionsDir = nodePath.join(claudeConfigRootFor(db, seatNodeId), "sessions");
       // The verified native process's own pid.json is the seat's after a /rename; the name match stays the fallback.
