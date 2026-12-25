@@ -364,6 +364,10 @@ function locateAntigravityComposer(
         };
       }
     }
+    // A closing composer rule sat above the footer, so this is a framed layout. If its
+    // opening border or prompt-row validation failed, fail closed rather than falling
+    // through into Case B's unframed prompt scan (which could match a quoted `>` inside a draft).
+    return null;
   }
 
   // Case B: Unframed prompt line directly above a recognized `agy` footer.
