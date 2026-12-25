@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import type { ClaudeCompactionEnforcer } from "./claude-compaction-enforcer.js";
+import type { CompactionEnforcerRegistry } from "./compaction-enforcer-registry.js";
 import { compactionBasisPercentage, type ContextUsageStore } from "./context-usage-store.js";
 import {
   isAttentionRequiredReadinessCode,
@@ -65,7 +66,7 @@ export class ContextMonitor {
   private db: Database.Database;
   private store: ContextUsageStore;
   private claudeContextProvisioner: ClaudeContextProvisioner | null;
-  private compactionEnforcer: ClaudeCompactionEnforcer | null;
+  private compactionEnforcer: ClaudeCompactionEnforcer | CompactionEnforcerRegistry | null;
   private readinessCheckers: Record<string, RuntimeReadinessChecker | undefined>;
   private usageSamples: UsageSamplesStore | null = null;
   private providerWindowSampler: (() => ProviderWindowSampleInput[]) | null = null;
@@ -76,7 +77,7 @@ export class ContextMonitor {
     db: Database.Database,
     store: ContextUsageStore,
     claudeContextProvisioner?: ClaudeContextProvisioner,
-    compactionEnforcer?: ClaudeCompactionEnforcer,
+    compactionEnforcer?: ClaudeCompactionEnforcer | CompactionEnforcerRegistry,
     readinessCheckers?: Record<string, RuntimeReadinessChecker | undefined>,
     usageSamples?: UsageSamplesStore,
     providerWindowSampler?: () => ProviderWindowSampleInput[],
@@ -156,7 +157,8 @@ export class ContextMonitor {
 
       // Usage observation cannot establish that native OMP resumed the requested conversation.
       if (session.runtime !== "pi" && session.runtime !== "omp-tui") await this.normalizeStartupStatus(session, pass);
-      await this.maybeAutoCompact(session, observed, sampleAccepted);
+      // Codex query also returns stopped sessions with resume_token for telemetry; never auto-compact stopped seats.
+      if (session.status === undefined || session.status === "running") await this.maybeAutoCompact(session, observed, sampleAccepted);
     }
     this.drainProviderWindowSamples();
   }
@@ -219,7 +221,7 @@ export class ContextMonitor {
       // compacts (#2682).
       const prepared = await this.compactionEnforcer.drainPendingPreparedCompact?.({
         nodeId: session.node_id, sessionName: session.session_name, cwd: session.cwd, runtime: session.runtime,
-        lastUsedPercentage: percentage, sessionId: usage?.sessionId ?? null,
+        lastUsedPercentage: percentage, transcriptPath: usage?.transcriptPath ?? null, sessionId: usage?.sessionId ?? null,
         ...(rejectedObservation ? { conversationChangeOnly: true } : {}),
         ...(!rejectedObservation && !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
         isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
