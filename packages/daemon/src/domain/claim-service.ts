@@ -113,6 +113,7 @@ interface ClaimServiceDeps {
   };
   /** #421 — start time of the pane's current Claude process; a sidecar sampled earlier is skipped. */
   claudeProcessStartedAt?: ResumeTokenCaptureDeps["claudeProcessStartedAt"];
+  antigravityProcessStartedAt?: ResumeTokenCaptureDeps["antigravityProcessStartedAt"];
   /** Process census for the runtime proof in `reconcileSession`; defaults to the live process table. */
   listProcesses?: NativeProcessLister;
   resumeTokenCapturer?: ResumeTokenCaptureDeps["resumeTokenCapturer"];
@@ -154,6 +155,7 @@ export class ClaimService {
   private claudeContextProvisioner: ClaimServiceDeps["claudeContextProvisioner"] | null;
   private contextUsageStore: ClaimServiceDeps["contextUsageStore"] | null;
   private claudeProcessStartedAt: ClaimServiceDeps["claudeProcessStartedAt"] | null;
+  private antigravityProcessStartedAt: ClaimServiceDeps["antigravityProcessStartedAt"] | null;
   private listProcesses: NativeProcessLister | undefined;
   private resumeTokenCapturer: ClaimServiceDeps["resumeTokenCapturer"] | null;
   private piRunnerStateStore: ClaimServiceDeps["piRunnerStateStore"] | null;
@@ -177,6 +179,7 @@ export class ClaimService {
     this.claudeContextProvisioner = deps.claudeContextProvisioner ?? null;
     this.contextUsageStore = deps.contextUsageStore ?? null;
     this.claudeProcessStartedAt = deps.claudeProcessStartedAt ?? null;
+    this.antigravityProcessStartedAt = deps.antigravityProcessStartedAt ?? null;
     this.listProcesses = deps.listProcesses;
     this.resumeTokenCapturer = deps.resumeTokenCapturer ?? null;
     this.piRunnerStateStore = deps.piRunnerStateStore ?? null;
@@ -303,7 +306,7 @@ export class ClaimService {
         ? (this.db.prepare("SELECT cwd FROM nodes WHERE id=?").get(input.nodeId) as { cwd: string | null } | undefined)?.cwd ?? undefined : undefined;
       const derived = await deriveResumeToken(
         { runtime: input.runtime, sessionName: input.sessionName, nodeId: input.nodeId, cwd },
-        { contextUsageStore: this.contextUsageStore, claudeProcessStartedAt: this.claudeProcessStartedAt, resumeTokenCapturer: this.resumeTokenCapturer, piRunnerStateStore: this.piRunnerStateStore, ompRunnerStateStore: this.ompRunnerStateStore, ompTuiStateStore: this.ompTuiStateStore },
+        { contextUsageStore: this.contextUsageStore, claudeProcessStartedAt: this.claudeProcessStartedAt, antigravityProcessStartedAt: this.antigravityProcessStartedAt, resumeTokenCapturer: this.resumeTokenCapturer, piRunnerStateStore: this.piRunnerStateStore, ompRunnerStateStore: this.ompRunnerStateStore, ompTuiStateStore: this.ompTuiStateStore },
       );
       if (derived.outcome === "exempt" || derived.outcome === "noop") return { outcome: derived.outcome };
       const runtime = input.runtime as string; // non-null past exempt

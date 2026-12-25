@@ -17,13 +17,16 @@
 // derive sites the ruling asked us to share.
 
 import { resumeTypeForRuntime, validateResumeToken, type ResumeType } from "./resume-token-validation.js";
+import { deriveAntigravityResumeToken } from "./antigravity-telemetry.js";
 
 export interface ResumeTokenCaptureDeps {
   contextUsageStore?: {
-    readSidecar(sessionName: string): { ok: true; data: { session_id?: string; sampled_at?: string } } | { ok: false; reason: string };
+    readSidecar(sessionName: string): { ok: true; data: { session_id?: string | null; conversation_id?: string | null; sampled_at?: string | null; source?: string } } | { ok: false; reason: string };
   } | null;
   /** Start time (`ps` lstart) of the Claude process now in the seat's pane, or null when unknown. */
   claudeProcessStartedAt?: ((sessionName: string) => Promise<string | null>) | null;
+  /** Start time (`ps` lstart) of the Antigravity (`agy`) process now in the seat's pane, or null when unknown. */
+  antigravityProcessStartedAt?: ((sessionName: string) => Promise<string | null>) | null;
   resumeTokenCapturer?: {
     /** `nodeId` lets the capture search the seat's own CODEX_HOME when it declares one. */
     captureCodexThreadId(sessionName: string, opts?: { nodeId?: string }): Promise<string | undefined>;
@@ -130,6 +133,10 @@ export async function deriveResumeToken(
     }
     if (state.sessionFile.trim().length > 0) token = state.sessionFile.trim();
     else return { outcome: "skipped", reason: "missing_sidecar" };
+  } else if (runtime === "antigravity") {
+    const derived = await deriveAntigravityResumeToken(input.sessionName, deps);
+    if (derived.outcome !== "token") return derived;
+    token = derived.token;
   } else {
     return { outcome: "noop" }; // resumeType set but runtime is not one we derive — defensive
   }

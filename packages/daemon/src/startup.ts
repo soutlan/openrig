@@ -95,6 +95,7 @@ import { OmpResumeAdapter } from "./adapters/omp-resume.js";
 import { OmpTuiResumeAdapter } from "./adapters/omp-tui-resume.js";
 import { OmpTuiRuntimeAdapter } from "./adapters/omp-tui-runtime-adapter.js";
 import { OmpSeatLauncher } from "./adapters/omp-seat-launch.js";
+import { wireAntigravityRuntime } from "./adapters/antigravity-wiring.js";
 import { contextUsageDirectory, telemetrySidecarPath } from "./domain/telemetry-state-paths.js";
 import { OMP_PROVIDER_ENV_VARS, OMP_PROVIDER_EXTRA_ENV_VARS } from "./adapters/pi-runner-protocol.js";
 import { RigSpecExporter } from "./domain/rigspec-exporter.js";
@@ -1180,6 +1181,15 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     { runnerGrant: resumeRunnerGrant("omp"), stateRootForSession: ompStateRootForSession, launchPath: process.env.PATH },
   );
   const ompTuiResume = new OmpTuiResumeAdapter(ompSeatLauncher, (p: string) => fs.existsSync(p));
+  const antigravity = wireAntigravityRuntime({
+    openrigHome: OPENRIG_HOME, tmuxAdapter, seatLaunchEnvironment, launchPath: launchSessionEnv.PATH,
+    boundPaneForSession: session => {
+      const address = sessionRegistry.resolveAddress(session);
+      if (address?.sessionName !== session) return null;
+      const binding = sessionRegistry.getBindingForNode(address.nodeId);
+      return binding?.attachmentType === "tmux" && binding.tmuxSession === session ? binding.tmuxPane : null;
+    },
+  });
   // Services infrastructure (RigEnv) — created early so restore/bootstrap can use it
   const { ComposeServicesAdapter } = await import("./adapters/compose-services-adapter.js");
   const { ServiceOrchestrator } = await import("./domain/service-orchestrator.js");
@@ -1203,7 +1213,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const restoreOrchestrator = new RestoreOrchestrator({
     awaitSeatPoolSettlements: async rigId => { await waitForPoolAfterDown?.(rigId); },
     db, rigRepo, sessionRegistry, eventBus, snapshotRepo, snapshotCapture,
-    checkpointStore, nodeLauncher, tmuxAdapter, claudeResume, codexResume, piResume, ompResume, ompTuiResume,
+    checkpointStore, nodeLauncher, tmuxAdapter, claudeResume, codexResume, piResume, ompResume, ompTuiResume, antigravityResume: antigravity.resume,
     transcriptStore, serviceOrchestrator,
     getDesiredClaudeActivityHooks: createDesiredClaudeActivityHooksReader(db, {
       exists: (p: string) => fs.existsSync(p), readFile: (p: string) => fs.readFileSync(p, "utf-8"),
@@ -1660,7 +1670,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     seatPoolArm: (nodeId) => lateSeatPoolArm.fn?.(nodeId) ?? null,
     sessionRegistry, eventBus, nodeLauncher, startupOrchestrator,
     fsOps: { readFile: (p: string) => fs.readFileSync(p, "utf-8"), exists: (p: string) => fs.existsSync(p) },
-    adapters: withCommunityHarnesses({ "claude-code": claudeAdapter, "codex": codexAdapter, "pi": piAdapter, "omp": ompAdapter, "omp-tui": ompTuiAdapter, "stub": stubAdapter, "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter() }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants }),
+    adapters: withCommunityHarnesses({ "claude-code": claudeAdapter, "codex": codexAdapter, "pi": piAdapter, "omp": ompAdapter, "omp-tui": ompTuiAdapter, "antigravity": antigravity.adapter, "stub": stubAdapter, "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter() }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants }),
     tmuxAdapter,
     agentImageLibrary,
     continuityPolicyMaterializer,
@@ -1758,6 +1768,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     "pi": piAdapter,
     "omp": ompAdapter,
     "omp-tui": ompTuiAdapter,
+    "antigravity": antigravity.adapter,
     "stub": stubAdapter,
     "terminal": new (await import("./adapters/terminal-adapter.js")).TerminalAdapter(),
   }, { tmux: tmuxAdapter, seatLaunchEnvironment, environmentStartup, piAdapter, runnerGrants });
@@ -1963,6 +1974,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // (Claude sidecar reader + Codex thread-id capturer, both reuse).
     contextUsageStore,
     claudeProcessStartedAt,
+    antigravityProcessStartedAt: antigravity.processStartedAt,
     resumeTokenCapturer: resumeMetadataRefresher,
     // OPR.0.4.6.PI1 FR-6 — pi-runner sidecar reader (the adapter exposes it).
     piRunnerStateStore: piAdapter,
@@ -3251,7 +3263,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
       postCompactStagePending: (sessionName) => deps.compactionEnforcer?.hasPendingPostCompactStage(sessionName) ?? false,
       lifecycle: new SeatLifecycleService({ db, eventBus, rigRepo, sessionRegistry, tmuxAdapter }),
       capture: seat => deriveResumeToken({ runtime: seat.runtime, sessionName: seat.canonicalSessionName ?? "", nodeId: seat.nodeId }, {
-        contextUsageStore, claudeProcessStartedAt, resumeTokenCapturer: resumeMetadataRefresher,
+        contextUsageStore, claudeProcessStartedAt, antigravityProcessStartedAt: antigravity.processStartedAt, resumeTokenCapturer: resumeMetadataRefresher,
         piRunnerStateStore: piAdapter, ompRunnerStateStore: ompAdapter,
         ompTuiStateStore: { readSessionFile: session => ompTuiAdapter.readLiveSessionFile(session) },
       }),
@@ -3620,6 +3632,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     pi: piAdapter,
     omp: ompAdapter,
     "omp-tui": ompTuiAdapter,
+    antigravity: antigravity.adapter,
   }, usageSamplesStore, () => providerWindowSamplesFromSignals(
     collectClaudeSignalsFromProviderUsageDirectory(
       providerUsageDirectory(OPENRIG_HOME),

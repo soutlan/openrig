@@ -6,6 +6,7 @@ import type { SessionRegistry } from "../session-registry.js";
 import type { SeatIdentityStore } from "../seat-identity-store.js";
 import type { ContextUsageStore } from "../context-usage-store.js";
 import { ompProcessInPane, type OmpSeatState } from "../../adapters/omp-seat-protocol.js";
+import { prepareAntigravityModelObservation } from "../antigravity-telemetry.js";
 import { parseSqliteUtcMs } from "../sqlite-time.js";
 import { ProcessCensus } from "../process-census.js";
 import {
@@ -22,7 +23,7 @@ import type { EffectiveModelRead, PinnedSeat } from "./model-divergence-monitor.
 export interface ModelObservation {
   status: "observed" | "unknown";
   model: string | null;
-  source: NativeModelObservation["source"] | "omp-tui-selection" | "omp-assistant-response" | "runner_reported" | null;
+  source: NativeModelObservation["source"] | "omp-tui-selection" | "omp-assistant-response" | "antigravity-statusline" | "runner_reported" | null;
   observedAt: string | null;
   generation: string | null;
   reason: string | null;
@@ -232,7 +233,7 @@ export class CurrentModelReader {
     const unknown = (reason: string) => unknownModelObservation(reason, generation);
     if (node.sessionStatus !== "running" || !node.canonicalSessionName) return unknown("seat-not-running");
     const sessionName = node.canonicalSessionName;
-    if (!["claude-code", "codex", "pi", "omp", "omp-tui"].includes(node.runtime ?? "")) {
+    if (!["claude-code", "codex", "pi", "omp", "omp-tui", "antigravity"].includes(node.runtime ?? "")) {
       if (!node.runtime || ["stub", "terminal"].includes(node.runtime) || !this.deps.runnerObservations) return unknown("unsupported-runtime");
       const policy = { freshnessMs: FRESHNESS_THRESHOLD_MS, runtime: node.runtime };
       const initial = this.deps.runnerObservations.getRunnerObservation(node.nodeId, "model", policy);
@@ -254,6 +255,15 @@ export class CurrentModelReader {
     try {
       const pid = await native.getPanePid(binding.tmuxPane);
       if (!pid) return unknown("pane-unavailable");
+      if (node.runtime === "antigravity") {
+        return prepareAntigravityModelObservation({
+          nodeId: node.nodeId, sessionName, generation, bootMs: boot, pane: binding.tmuxPane, panePid: pid,
+          processes: await native.listProcesses(), readSidecar: (session) => this.deps.context.readSidecar(session),
+          isOccupantContinuedByAdoption: (id, gen) => this.deps.sessions.isOccupantContinuedByAdoption(id, gen),
+          occupantUnchanged: (finalPid) => this.occupantUnchanged(node.nodeId, sessionName, generation, binding, pid, finalPid),
+          unknown, now: this.deps.now ?? Date.now,
+        });
+      }
       if (node.runtime === "omp-tui") {
         const read = () => this.deps.ompTuiState?.(sessionName);
         const state = read();

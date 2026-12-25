@@ -56,8 +56,16 @@ interface SidecarRaw {
   /** Claude's statusline `cost.total_cost_usd`: a cumulative client-side estimate for the native session. */
   cost?: { total_cost_usd?: number | null } | null;
   sampled_at?: string;
-  /** Who wrote the sample, when it isn't Claude's status line: OMP's seat extension writes "omp_extension". */
+  /** Who wrote the sample, when it isn't Claude's status line: OMP's seat extension writes "omp_extension",
+   *  Antigravity's statusLine collector writes "antigravity_statusline". */
   source?: string;
+  /** Antigravity statusLine fields. */
+  conversation_id?: string | null;
+  model?: { id?: string | null; effort?: string | null; display_name?: string | null } | null;
+  cli_version?: string | null;
+  agent_state?: string | null;
+  tool_confirmation_pending?: boolean;
+  quota?: Record<string, unknown> | null;
 }
 
 interface ContextUsageRow {
@@ -323,8 +331,10 @@ export class ContextUsageStore {
     }
 
     const cw = raw.context_window;
+    const isAntigravity = raw.source === "antigravity_statusline";
     // OMP's extension writes this sidecar from its own accounting; its percentage is not Claude's.
-    const compactionRelative = raw.source !== "omp_extension" && countsAgainstCompactWindow(raw.claude_version);
+    // Antigravity's statusLine used_percentage is scaled to its auto-compaction ceiling (512k on 1M models).
+    const compactionRelative = isAntigravity || (raw.source !== "omp_extension" && countsAgainstCompactWindow(raw.claude_version));
     // `usedPercentage` is always of the full model window. Where Claude's own figure is not, derive it from the tokens;
     // without them only that value is unknown, never the compaction figure under the wrong name. The sample stays
     // known, so compaction and context states still have Claude's figure.
@@ -351,8 +361,8 @@ export class ContextUsageStore {
     return {
       availability: "known",
       reason: null,
-      // An OMP seat's extension writes this same sidecar from OMP's own context accounting, and says so.
-      source: raw.source === "omp_extension" ? "omp_extension_json" : "claude_statusline_json",
+      // An OMP seat's extension and Antigravity's statusLine collector write this same sidecar, tagged by source.
+      source: raw.source === "omp_extension" ? "omp_extension_json" : isAntigravity ? "antigravity_statusline_json" : "claude_statusline_json",
       usedPercentage: compactionRelative ? fullWindow : cw.used_percentage,
       remainingPercentage: !compactionRelative ? cw.remaining_percentage ?? null : fullWindow !== null ? 100 - fullWindow : null,
       compactionUsedPercentage: compactionRelative ? cw.used_percentage : null,
@@ -476,7 +486,8 @@ export class ContextUsageStore {
           context_usage.transcript_path IS excluded.transcript_path AND
           context_usage.sampled_at IS excluded.sampled_at AND
           context_usage.occupant_generation IS excluded.occupant_generation AND
-          context_usage.configured_budget_tokens IS excluded.configured_budget_tokens)
+          context_usage.configured_budget_tokens IS excluded.configured_budget_tokens AND
+          context_usage.compaction_used_percentage IS excluded.compaction_used_percentage)
     `).run(
       nodeId,
       usage.sessionId,
@@ -510,7 +521,7 @@ export class ContextUsageStore {
     }
     if (!this.runnerObservations) return null;
     // Preserve all existing built-in collectors.
-    if (!seat || !seat.runtime || ["claude-code", "codex", "omp", "omp-tui", "terminal", "stub"].includes(seat.runtime)) return null;
+    if (!seat || !seat.runtime || ["claude-code", "codex", "omp", "omp-tui", "antigravity", "terminal", "stub"].includes(seat.runtime)) return null;
     if (seat.session_name !== sessionName) return this.unknownUsage("session_mismatch");
     const read = this.runnerObservations.getRunnerObservation(nodeId, "context", { freshnessMs: FRESHNESS_THRESHOLD_MS, runtime: seat.runtime });
     if (!read.report) return this.unknownUsage(read.reason === "stale" || read.reason === "session_mismatch" ? read.reason : "no_data");

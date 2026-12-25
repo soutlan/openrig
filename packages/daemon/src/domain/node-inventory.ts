@@ -15,6 +15,7 @@ import type { NodeInventoryEntry, NodeDetailEntry, NodeDetailPeer, NodeDetailEdg
 import { identityVerdictConfirmsSessionMissing, identityVerdictConfirmsExecutorStopped, identityVerdictDownranksRunning } from "./types.js";
 import { isShellForeground } from "./shell-classifier.js";
 import { resolveSeatEffort } from "./seat-effort.js";
+import { attachAntigravityObservedFields } from "./antigravity-telemetry.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import { buildOrientedMap } from "./startup-proof.js";
 import { getLatestStartupFailedEvent, readPendingStartupContext } from "./startup-orchestrator.js";
@@ -1771,11 +1772,11 @@ export function getNodeInventoryWithContext(
           runtime: e.runtime,
         }
       : undefined;
-    return {
+    return attachAntigravityObservedFields(db, {
       ...e,
       contextUsage: { ...usage, currentUsage: null },
       ...(transcriptIngest ? { transcriptIngest } : {}),
-    };
+    }, contextUsageStore);
   });
 }
 
@@ -1802,7 +1803,7 @@ export function getNodeDetailWithContext(
     detail.contextUsage = contextUsageStore.unknownUsage("no_data");
   }
 
-  return detail;
+  return attachAntigravityObservedFields(db, detail, contextUsageStore);
 }
 
 /** The rungs that can answer the needs-input signal (the ones `arbitrate` consults,
