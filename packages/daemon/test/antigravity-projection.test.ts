@@ -935,4 +935,81 @@ describe("Antigravity per-seat --agent projection, guidance, hooks, and Shared-C
     expect(shrunk.files).toHaveLength(1);
     expect(listAntigravityGuidanceFiles(chunkedPath)).toHaveLength(1);
   });
+
+  it("refuses symlinked settings.json on launch and preserves executable bits when projecting skill helper scripts", async () => {
+    const seatIdentity = { rigId: "r1", rigName: "demo", logicalId: "core.exec" };
+    const paths = resolveAntigravitySeatStoragePaths({
+      openrigHome,
+      seatIdentity,
+      sessionName: "exec@demo",
+    });
+
+    // 1. Project a skill containing an executable helper script (0755) and confirm mode bits survive.
+    const srcSkill = path.join(tmpDir, "exec-skill");
+    fs.mkdirSync(path.join(srcSkill, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(srcSkill, "SKILL.md"), "---\nname: exec-skill\ndescription: Exec test\n---\n", "utf-8");
+    const srcScript = path.join(srcSkill, "scripts", "run.sh");
+    fs.writeFileSync(srcScript, "#!/bin/sh\necho ok\n", "utf-8");
+    fs.chmodSync(srcScript, 0o755);
+
+    const proj = projectAntigravitySeat({
+      plan: {
+        runtime: "antigravity",
+        cwd: sharedRepo,
+        entries: [
+          { effectiveId: "exec-skill", category: "skill", absolutePath: srcSkill, classification: "safe_projection", sourceHash: "he" },
+        ],
+        startup: { files: [], actions: [] },
+        conflicts: [],
+        noOps: [],
+        diagnostics: [],
+      },
+      binding: {
+        id: "b1", nodeId: "n1", attachmentType: "tmux", tmuxSession: "exec@demo",
+        tmuxWindow: null, tmuxPane: "%1", cmuxWorkspace: null, cmuxSurface: null,
+        updatedAt: "", cwd: sharedRepo, seatSkillsRoot: paths.skillsDir,
+      },
+      paths,
+      inheritMcp: true,
+      homeDir,
+      fsOps: defaultAntigravityProjectionFsOps(),
+    });
+    expect(proj.failed).toEqual([]);
+    const projectedScript = path.join(paths.skillsDir, "exec-skill", "scripts", "run.sh");
+    expect(fs.statSync(projectedScript).mode & 0o111).not.toBe(0);
+    expect(fs.statSync(projectedScript).mode & 0o777).toBe(0o755);
+
+    // 2. Symlinked settings.json pointing outside seat storage refuses launch and leaves external sentinel untouched.
+    const sentinel = path.join(sharedRepo, "sentinel.json");
+    fs.writeFileSync(sentinel, '{"sentinel":true}\n', "utf-8");
+    fs.rmSync(paths.settingsPath, { force: true });
+    fs.symlinkSync(sentinel, paths.settingsPath);
+
+    const sendShellCommand = vi.fn(async () => ({ ok: true as const }));
+    const tmux = {
+      hasSession: vi.fn(async () => true),
+      getPanePid: vi.fn(async () => 4000),
+      getPaneCommand: vi.fn(async () => "zsh"),
+      sendShellCommand,
+      capturePaneContent: vi.fn(async () => ""),
+    } as unknown as TmuxAdapter;
+    const launcher = new AntigravitySeatLauncher({
+      tmux,
+      fsOps: defaultAntigravityProjectionFsOps(),
+      stateRoot: path.join(openrigHome, "state", "antigravity"),
+      openrigHome,
+      homeDir,
+      collectorScriptPath: "/opt/collector.cjs",
+      contextSidecarPath: () => path.join(tmpDir, "sidecar.json"),
+    });
+    const launchRes = await launcher.launch({
+      sessionName: "exec@demo",
+      cwd: sharedRepo,
+      seatRoot: paths.seatRoot,
+      agentName: paths.agentName,
+    });
+    expect(launchRes).toMatchObject({ ok: false, reason: "send_failed" });
+    expect(sendShellCommand).not.toHaveBeenCalled();
+    expect(fs.readFileSync(sentinel, "utf-8")).toBe('{"sentinel":true}\n');
+  });
 });

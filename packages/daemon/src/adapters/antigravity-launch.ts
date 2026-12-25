@@ -18,6 +18,7 @@ import {
   antigravityBaselineAllowRules,
   compileAntigravitySettingsPermissions,
 } from "../domain/antigravity-permissions.js";
+import { writeSafeAntigravitySeatFile } from "./antigravity-projection.js";
 
 export const ANTIGRAVITY_RUNTIME = "antigravity" as const;
 export const ANTIGRAVITY_RESUME_TYPE = "antigravity_id" as const;
@@ -633,22 +634,29 @@ export class AntigravitySeatLauncher {
     const fallbackPaths = this.paths(sessionName);
     const seatRoot = request.seatRoot ?? fallbackPaths.seatRoot;
     const settingsPath = nodePath.join(seatRoot, "settings.json");
-    this.fs.mkdirp(seatRoot);
     const sidecarPath = this.sidecarPath(sessionName);
-    const settings = buildAntigravitySettingsJson(
-      {
-        cwd: request.cwd,
-        collectorScriptPath: this.deps.collectorScriptPath,
-        sidecarPath,
-        nodeExecutable: this.deps.nodeExecutable,
-        permissionMode: request.permissionMode,
-        permissions: request.permissions,
-        openrigHome: this.deps.openrigHome,
-        homeDir: this.deps.homeDir,
-      },
-      this.fs.realpath,
-    );
-    this.fs.writeFile(settingsPath, JSON.stringify(settings, null, 2));
+    try {
+      const settings = buildAntigravitySettingsJson(
+        {
+          cwd: request.cwd,
+          collectorScriptPath: this.deps.collectorScriptPath,
+          sidecarPath,
+          nodeExecutable: this.deps.nodeExecutable,
+          permissionMode: request.permissionMode,
+          permissions: request.permissions,
+          openrigHome: this.deps.openrigHome,
+          homeDir: this.deps.homeDir,
+        },
+        this.fs.realpath,
+      );
+      writeSafeAntigravitySeatFile(seatRoot, settingsPath, `${JSON.stringify(settings, null, 2)}\n`, this.fs);
+    } catch (error) {
+      return {
+        ok: false,
+        reason: "send_failed",
+        message: `Antigravity launch refused: could not safely write per-seat settings.json (${(error as Error).message}).`,
+      };
+    }
 
     let agyCommand = "agy";
     try {
