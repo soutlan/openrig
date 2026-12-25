@@ -21,6 +21,8 @@ const DECIMAL_MEGABYTE = 1_000_000;
 const DEFAULT_DENSE_SESSION_TOKENS_PER_MB = 153_000;
 const PREPARE_TARGET_TOKENS = 600_000;
 const CUTOVER_TARGET_TOKENS = 900_000;
+const ANTIGRAVITY_PREPARE_TARGET_TOKENS = 340_000;
+const ANTIGRAVITY_CUTOVER_TARGET_TOKENS = 435_000;
 
 export const CONTINUITY_POLICY_DOC = [
   "Transcript bytes are a calibrated proxy, not tokens: measured density on this VM ranged 113K–153K tokens/MB and varies by session shape.",
@@ -175,7 +177,13 @@ export function materializeContinuityPolicy(
     );
   }
   const density = input.tokensPerMegabyte ?? DEFAULT_DENSE_SESSION_TOKENS_PER_MB;
-  const prepareThreshold = thresholdBytes(PREPARE_TARGET_TOKENS, density);
+  const prepareTargetTokens = input.runtime === "antigravity"
+    ? ANTIGRAVITY_PREPARE_TARGET_TOKENS
+    : PREPARE_TARGET_TOKENS;
+  const cutoverTargetTokens = input.runtime === "antigravity"
+    ? ANTIGRAVITY_CUTOVER_TARGET_TOKENS
+    : CUTOVER_TARGET_TOKENS;
+  const prepareThreshold = thresholdBytes(prepareTargetTokens, density);
   const watchedFilePath = input.watchedFilePath?.trim() || null;
   const common = {
     policy: "context-usage-threshold",
@@ -209,7 +217,7 @@ export function materializeContinuityPolicy(
       }],
     };
   }
-  const cutoverThreshold = thresholdBytes(CUTOVER_TARGET_TOKENS, density);
+  const cutoverThreshold = thresholdBytes(cutoverTargetTokens, density);
   const identity = seatIdentity(input);
   const prepareMessage = `${renderRung1IncumbentNotice(identity)}\n\n${CONTINUITY_POLICY_DOC}`;
   const cutoverBaton = renderRung2Baton(identity);

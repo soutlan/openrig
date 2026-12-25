@@ -354,4 +354,169 @@ describe("Antigravity compaction restore bridge and refocus hooks (ticket 014)",
     expect(refocusJson.injectSteps).toBeUndefined();
     expect(refocusJson.hookSpecificOutput?.additionalContext).toContain("REFOCUS (just compacted");
   });
+
+  // PR #5 P2-2 regression: a delivered managed marker must NOT suppress refocus on a later manual /compact.
+  it("clears managedRefocusPending on delivery and ignores delivered markers in refocus after a later manual /compact (P2-2)", () => {
+    const { transcriptFull, transcriptCompact, runRefocus } = makeRefocusFixture();
+    const mapPath = join(root, "maps", "restore-map.md");
+    mkdirSync(dirname(mapPath), { recursive: true });
+    writeFileSync(mapPath, "# Map\n", "utf8");
+
+    writeAntigravityRestorePendingMarker({
+      sessionName: SEAT,
+      attemptId: "att-agy-cycle-1",
+      mapPath,
+      sessionId: UUID_A,
+      transcriptPath: transcriptFull,
+      openrigHome: home,
+      policy: {
+        enabled: true,
+        thresholdPercent: 80,
+        preCompactInstruction: "",
+        compactInstruction: "",
+        messageInline: "",
+        messageFilePath: "",
+        postRestoreAuditInstruction: "",
+      },
+    });
+
+    // Complete cycle 1: Stop(TERMINAL_CUSTOM_HOOK) -> bridge + refocus deliver on the restore prompt.
+    runRefocus({
+      hook_event_name: "Stop",
+      terminationReason: "TERMINAL_CUSTOM_HOOK",
+      fullyIdle: true,
+      lastUserInput: "/compact",
+      session_id: UUID_A,
+      transcript_path: transcriptCompact,
+    });
+    const deliveredBridge = runBridge("antigravity", {
+      hook_event_name: "PreInvocation",
+      invocationNum: 0,
+      lastUserInput: `${ANTIGRAVITY_RESTORE_PROMPT_PREFIX}\nCycle 1 restore.`,
+      session_id: UUID_A,
+      transcript_path: transcriptCompact,
+    });
+    expect(JSON.parse(deliveredBridge.stdout).injectSteps).toHaveLength(1);
+    const deliveredRefocus = runRefocus({
+      hook_event_name: "PreInvocation",
+      invocationNum: 0,
+      lastUserInput: `${ANTIGRAVITY_RESTORE_PROMPT_PREFIX}\nCycle 1 restore.`,
+      session_id: UUID_A,
+      transcript_path: transcriptCompact,
+    });
+    expect(JSON.parse(deliveredRefocus.stdout).injectSteps).toHaveLength(1);
+
+    // Bridge must have cleared managedRefocusPending on disk upon delivery.
+    const markerPath = antigravityRestorePendingMarkerPath(home, SEAT);
+    const markerAfter = JSON.parse(readFileSync(markerPath, "utf8")) as {
+      deliveryCount?: number;
+      managedRefocusPending?: boolean;
+    };
+    expect(markerAfter.deliveryCount).toBe(1);
+    expect(markerAfter.managedRefocusPending).toBe(false);
+
+    // Now the operator runs a manual /compact shortly afterward (no new daemon marker written).
+    runRefocus({
+      hook_event_name: "Stop",
+      terminationReason: "TERMINAL_CUSTOM_HOOK",
+      fullyIdle: true,
+      lastUserInput: "/compact",
+      session_id: UUID_A,
+      transcript_path: transcriptCompact,
+    });
+
+    // Next normal prompt MUST receive refocus immediately (NOT held for 10 minutes).
+    const afterManual = runRefocus({
+      hook_event_name: "PreInvocation",
+      invocationNum: 0,
+      lastUserInput: "continue working after manual compact",
+      session_id: UUID_A,
+      transcript_path: transcriptCompact,
+    });
+    expect(JSON.parse(afterManual.stdout).injectSteps?.[0]?.systemMessage?.systemMessage).toContain("REFOCUS (just compacted");
+
+    // Defense in depth: even if a legacy delivered marker still had managedRefocusPending: true,
+    // refocus must ignore any marker with deliveryCount > 0.
+    writeFileSync(markerPath, JSON.stringify({
+      ...markerAfter,
+      managedRefocusPending: true,
+      deliveryCount: 1,
+    }), "utf8");
+    runRefocus({
+      hook_event_name: "Stop",
+      terminationReason: "TERMINAL_CUSTOM_HOOK",
+      fullyIdle: true,
+      lastUserInput: "/compact",
+      session_id: UUID_A,
+      transcript_path: transcriptCompact,
+    });
+    const afterLegacyManual = runRefocus({
+      hook_event_name: "PreInvocation",
+      invocationNum: 0,
+      lastUserInput: "another normal prompt",
+      session_id: UUID_A,
+      transcript_path: transcriptCompact,
+    });
+    expect(JSON.parse(afterLegacyManual.stdout).injectSteps?.[0]?.systemMessage?.systemMessage).toContain("REFOCUS (just compacted");
+  });
+
+  // PR #5 P2-4 regression: an undelivered managed marker older than MANAGED_RESTORE_HOLD_MS
+  // must expire silently instead of injecting compaction restore context on an ordinary prompt.
+  it("expires stale undelivered managed markers after 10 minutes without injecting on ordinary prompts (P2-4)", () => {
+    const mapPath = join(root, "maps", "restore-map.md");
+    mkdirSync(dirname(mapPath), { recursive: true });
+    writeFileSync(mapPath, "# Map\n", "utf8");
+    const transcriptFull = join(root, "brain", UUID_A, ".system_generated", "logs", "transcript_full.jsonl");
+    const transcriptCompact = join(root, "brain", UUID_A, ".system_generated", "logs", "transcript.jsonl");
+    const createdAtMs = Date.parse("2026-12-25T12:00:00.000Z");
+
+    writeAntigravityRestorePendingMarker({
+      sessionName: SEAT,
+      attemptId: "att-agy-stale",
+      mapPath,
+      sessionId: UUID_A,
+      transcriptPath: transcriptFull,
+      openrigHome: home,
+      now: () => createdAtMs,
+      policy: {
+        enabled: true,
+        thresholdPercent: 80,
+        preCompactInstruction: "",
+        compactInstruction: "",
+        messageInline: "",
+        messageFilePath: "",
+        postRestoreAuditInstruction: "",
+      },
+    });
+
+    // 15 minutes later (> 10 min hold), an ordinary prompt arrives: MUST NOT inject, and marks expired.
+    const fifteenMinLater = new Date(createdAtMs + 15 * 60_000).toISOString();
+    const firstOrdinary = runBridge("antigravity", {
+      hook_event_name: "PreInvocation",
+      invocationNum: 0,
+      lastUserInput: "normal user prompt 15 minutes later",
+      session_id: UUID_A,
+      transcript_path: transcriptCompact,
+    }, { OPENRIG_TEST_CLOCK_NOW: fifteenMinLater });
+    expect(firstOrdinary.stdout.trim()).toBe("");
+
+    const markerAfter = JSON.parse(readFileSync(antigravityRestorePendingMarkerPath(home, SEAT), "utf8")) as {
+      managedRefocusPending?: boolean;
+      expiredAt?: string;
+      deliveryCount?: number;
+    };
+    expect(markerAfter.managedRefocusPending).toBe(false);
+    expect(markerAfter.expiredAt).toBe(fifteenMinLater);
+    expect(markerAfter.deliveryCount).toBe(0);
+
+    // A second ordinary prompt after expiry must STILL not inject!
+    const secondOrdinary = runBridge("antigravity", {
+      hook_event_name: "PreInvocation",
+      invocationNum: 0,
+      lastUserInput: "second normal user prompt",
+      session_id: UUID_A,
+      transcript_path: transcriptCompact,
+    }, { OPENRIG_TEST_CLOCK_NOW: new Date(createdAtMs + 16 * 60_000).toISOString() });
+    expect(secondOrdinary.stdout.trim()).toBe("");
+  });
 });

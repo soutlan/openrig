@@ -450,16 +450,25 @@ async function main() {
     return;
   }
 
+  if (marker.data.expiredAt) {
+    return;
+  }
+
   // Managed Antigravity compaction writes the restore-pending marker right before bare /compact
   // with `managedRefocusPending: true`. Hold delivery on SessionStart and intervening peer prompts
-  // until OpenRig's actionable restore prompt arrives (bounded by MANAGED_RESTORE_HOLD_MS).
+  // strictly until OpenRig's actionable restore prompt arrives; once older than MANAGED_RESTORE_HOLD_MS
+  // without a restore prompt, expire the marker so it can never inject on an unrelated ordinary prompt.
   if (antigravity && marker.data.managedRefocusPending === true) {
     if (eventName !== "PreInvocation") return;
-    const nowMs = Date.parse(nowIso());
-    const createdMs = typeof marker.data.createdAt === "string" ? Date.parse(marker.data.createdAt) : NaN;
-    const heldFor = Number.isFinite(nowMs) && Number.isFinite(createdMs) ? nowMs - createdMs : NaN;
-    if (Number.isFinite(heldFor) && heldFor >= 0 && heldFor < MANAGED_RESTORE_HOLD_MS
-      && !isManagedAntigravityRestorePrompt(promptText)) {
+    if (!isManagedAntigravityRestorePrompt(promptText)) {
+      const nowMs = Date.parse(nowIso());
+      const createdMs = typeof marker.data.createdAt === "string" ? Date.parse(marker.data.createdAt) : NaN;
+      const heldFor = Number.isFinite(nowMs) && Number.isFinite(createdMs) ? nowMs - createdMs : NaN;
+      if (Number.isFinite(heldFor) && heldFor >= MANAGED_RESTORE_HOLD_MS) {
+        marker.data.managedRefocusPending = false;
+        marker.data.expiredAt = nowIso();
+        writeMarker(marker);
+      }
       return;
     }
   }
@@ -477,6 +486,9 @@ async function main() {
   const context = boundRestoreContext(buildRestoreContext({ ...marker, claim }, antigravity), marker);
   marker.data.deliveredAt = nowIso();
   marker.data.deliveryCount = Number(marker.data.deliveryCount || 0) + 1;
+  if (antigravity || marker.data.runtime === "antigravity") {
+    marker.data.managedRefocusPending = false;
+  }
   if (claim && !claim.refused) marker.data.packetClaim = { claimId: claim.claimId, attemptId: claim.attemptId, occupant: claim.occupant };
   // What this hook wrote, not what the model received.
   marker.data.contextOutput = context.output;

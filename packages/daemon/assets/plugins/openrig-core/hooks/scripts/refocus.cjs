@@ -699,6 +699,7 @@ function runsForThisSeatsProject(env = process.env) {
       try {
         const marker = JSON.parse(fs.readFileSync(path.join(home, "compaction", "restore-pending", seatKey + suffix), "utf8"));
         if (marker.sessionName !== seat) continue;
+        if (Number(marker.deliveryCount || 0) > 0 || marker.expiredAt) continue;
         if (marker.sessionId) {
           if (marker.sessionId !== identity) continue;
         } else {
@@ -842,7 +843,7 @@ function runsForThisSeatsProject(env = process.env) {
         // compact was initiated by the enforcer. A manual /compact overwrites or omits the marker;
         // other occupants cannot hold this session. Read the early sentinel first if it survives.
         const marker = readMatchingRestoreMarker();
-        state.managedRestorePending = marker?.managedRefocusPending === true;
+        state.managedRestorePending = marker?.managedRefocusPending === true && !(Number(marker?.deliveryCount || 0) > 0);
         if (state.managedRestorePending) state.managedRestorePendingAt = new Date().toISOString();
         else delete state.managedRestorePendingAt;
       }

@@ -2155,12 +2155,18 @@ export class ClaudeCompactionEnforcer {
     attempt.status = "compact-sent";
     this.awaitingCompactSignal.delete(session);
     this.lateCompactSignal.delete(session);
-    this.owePostCompactRestore(session, attempt, undefined);
+    const earlyMapPath = inspection.exists ? (inspection.path ?? null) : null;
+    const earlyCompactInstruction = attempt.compactInstruction?.trim() ? attempt.compactInstruction : null;
+    const earlyCarry: RestoreCarry | undefined = (earlyMapPath || earlyCompactInstruction)
+      ? { mapPath: earlyMapPath, compactInstruction: earlyCompactInstruction }
+      : undefined;
+    this.owePostCompactRestore(session, attempt, earlyCarry);
     this.persist(session, attempt.attemptId, {
       phase: this.firstPostCompactStage,
       compactSignalSeenAt: detected.observedAt,
       compactConfirmedBy: "transcript",
       nativeCompactedBeforePrep: info,
+      ...(earlyCarry ? { restoreCarry: earlyCarry } : {}),
       ...(transcriptPath ? { compactTranscriptPath: transcriptPath } : {}),
     });
     if (this.onNativeCompactedBeforePrep) {
@@ -2943,20 +2949,30 @@ export class ClaudeCompactionEnforcer {
     const beforeWrite = () => {
       check();
       if (!marked) {
+        // #5053: the transcript this /compact goes into; a stale-sample poll carries none, so the seat's known path is kept.
+        const transcriptPath = input.transcriptPath ?? this.transcriptPaths.get(input.sessionName);
+        if (this.spec.onBeforeCompactWrite) {
+          try {
+            this.spec.onBeforeCompactWrite({
+              sessionName: input.sessionName,
+              attemptId: attempt.attemptId,
+              mapPath: attempt.mapPath,
+              sessionId: attempt.sessionId ?? input.sessionId ?? null,
+              transcriptPath: transcriptPath ?? null,
+              openrigHome: this.openrigHome,
+              policy: this.resolvePolicy(),
+            });
+          } catch (error) {
+            if (error instanceof DeliveryGuardError) throw error;
+            throw new DeliveryGuardError(
+              "compact_prewrite_failed",
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        }
         marked = true; attempt.compactInFlight = true;
         // #3389: the write's start, before it: a seat that compacts at once reports a time no earlier than this.
         attempt.compactWriteAt = this.now();
-        // #5053: the transcript this /compact goes into; a stale-sample poll carries none, so the seat's known path is kept.
-        const transcriptPath = input.transcriptPath ?? this.transcriptPaths.get(input.sessionName);
-        this.spec.onBeforeCompactWrite?.({
-          sessionName: input.sessionName,
-          attemptId: attempt.attemptId,
-          mapPath: attempt.mapPath,
-          sessionId: attempt.sessionId ?? input.sessionId ?? null,
-          transcriptPath: transcriptPath ?? null,
-          openrigHome: this.openrigHome,
-          policy: this.resolvePolicy(),
-        });
         this.persist(input.sessionName, attempt.attemptId, { compactSending: true, compactWriteAt: attempt.compactWriteAt, restoreCarry: carry, operatorInitiated,
           ...(transcriptPath ? { compactTranscriptPath: transcriptPath } : {}) });
       }
@@ -3001,7 +3017,18 @@ export class ClaudeCompactionEnforcer {
       // Nothing sent: a guard refusal before input, a retained send, or the transport's explicit sent:false
       // for a send that never reached its write.
       const notSent = !writeAttempted && (guardRefused || result.outcome === "retained" || result.sent === false);
-      if (notSent && marked) this.persist(input.sessionName, attempt.attemptId, { compactSending: undefined });
+      if (notSent && marked) {
+        this.persist(input.sessionName, attempt.attemptId, { compactSending: undefined });
+        try {
+          this.spec.clearPendingRestoreMarker?.({
+            sessionName: input.sessionName,
+            attemptId: attempt.attemptId,
+            openrigHome: this.openrigHome,
+          });
+        } catch {
+          // best-effort marker cleanup
+        }
+      }
       // A completed map whose /compact was refused before any input, for a window that isn't open yet, is held with the
       // same map instead of stopped and asked for again after the retry cooldown (#2682).
       // Explicit global draft refusal is reported by the idle preflight, before a draft_* input exception.
@@ -3149,6 +3176,15 @@ export class ClaudeCompactionEnforcer {
     this.afterUncertainCompact.delete(session);
     this.records.delete(session);
     this.restoreCarry.delete(session);
+    try {
+      this.spec.clearPendingRestoreMarker?.({
+        sessionName: session,
+        attemptId: wait.attemptId,
+        openrigHome: this.openrigHome,
+      });
+    } catch {
+      // best-effort marker cleanup
+    }
     const attempt = this.pendingPreCompactPrep.get(session);
     if (attempt?.status === "compact-sent" || attempt?.compact === "uncertain") this.pendingPreCompactPrep.delete(session);
     const manual = this.manualCompactionState.get(session);
@@ -3923,6 +3959,15 @@ export class ClaudeCompactionEnforcer {
       this.pendingPreCompactPrep.set(session, cancelledUnconfirmedAttempt(endedWatch.record, this.now()));
     }
     if (ended) this.noticeDebtEnded({ sessionName: session, reason: noticeReason, attemptId: ended });
+    try {
+      this.spec.clearPendingRestoreMarker?.({
+        sessionName: session,
+        attemptId: ended ?? attempt?.attemptId ?? null,
+        openrigHome: this.openrigHome,
+      });
+    } catch {
+      // best-effort marker cleanup
+    }
     return this.getPreparationState(session);
   }
 

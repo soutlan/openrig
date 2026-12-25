@@ -527,4 +527,33 @@ describe("continuity policy materializer (S20 P4)", () => {
     expect(source).not.toMatch(/setInterval|setTimeout|new\s+\w*Scheduler|cron/i);
     expect(source).toMatch(/jobsRepository\.register|registrar\.register/);
   });
+
+  // PR #5 P2-5 regression: Antigravity watchdog targets calibrate to AGY's 512k ceiling (below Claude's 600k/900k).
+  it("calibrates Antigravity prepare and cutover thresholds below AGY's 512k ceiling while leaving Claude unchanged (P2-5)", () => {
+    const claudePlan = materializeContinuityPolicy(CLAUDE_SEAT);
+    const agyPlan = materializeContinuityPolicy({
+      ...CLAUDE_SEAT,
+      runtime: "antigravity",
+      targetSession: "dev-agy@rig",
+      watchedFilePath: "/tmp/transcript_full.jsonl",
+    });
+
+    expect(agyPlan.jobs).toHaveLength(2);
+    expect(agyPlan.jobs[0]!.thresholdBytes).toBeLessThan(agyPlan.jobs[1]!.thresholdBytes!);
+    expect(agyPlan.jobs[0]!.thresholdBytes).toBeLessThan(claudePlan.jobs[0]!.thresholdBytes!);
+    expect(agyPlan.jobs[1]!.thresholdBytes).toBeLessThan(claudePlan.jobs[1]!.thresholdBytes!);
+    // At the default dense 153k tokens/MB density, both prepare (~340k) and cutover (~435k) stay below 512k tokens.
+    const max512kBytes = Math.floor((512_000 / 153_000) * 1_000_000);
+    expect(agyPlan.jobs[0]!.thresholdBytes).toBeLessThan(max512kBytes);
+    expect(agyPlan.jobs[1]!.thresholdBytes).toBeLessThan(max512kBytes);
+
+    const agyManaged = materializeContinuityPolicy({
+      ...CLAUDE_SEAT,
+      runtime: "antigravity",
+      compactionStrategy: "managed-compaction",
+      mechanic: undefined,
+    });
+    expect(agyManaged.jobs).toHaveLength(1);
+    expect(agyManaged.jobs[0]!.thresholdBytes).toBe(agyPlan.jobs[0]!.thresholdBytes);
+  });
 });

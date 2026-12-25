@@ -13,6 +13,7 @@ import {
   decodeStepMetadataCreatedAtMs,
   decodeUserInputIsCompactCommand,
   findAntigravityCompactStop,
+  isCompactCommandContent,
   resolveAntigravityConversationDbPath,
   resolveAntigravityTranscriptPath,
 } from "../src/domain/antigravity-compact-evidence.js";
@@ -435,5 +436,88 @@ describe("antigravityCompactEvidenceSince and CHECKPOINT confirmation (ticket 01
     } finally {
       db.close();
     }
+  });
+
+  // PR #5 P1-1 regression: agy wraps recorded USER_INPUT content in <USER_REQUEST>...</USER_REQUEST>
+  // followed by <ADDITIONAL_METADATA>...</ADDITIONAL_METADATA>. Both JSONL and SQLite fallback readers
+  // must recognize wrapped and raw /compact while still rejecting prose that mentions /compact.
+  it("recognizes agy <USER_REQUEST>-wrapped /compact in both transcript_full.jsonl and SQLite fallback (P1-1)", () => {
+    const wrappedBare = [
+      "<USER_REQUEST>",
+      "/compact",
+      "</USER_REQUEST>",
+      "<ADDITIONAL_METADATA>",
+      "The current local time is: 2026-12-25T12:00:02+02:00.",
+      "</ADDITIONAL_METADATA>",
+    ].join("\n");
+    const wrappedAttributed = '<USER_REQUEST source="tui">\n  /compact keep backlog\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ok</ADDITIONAL_METADATA>';
+    const wrappedNonCompact = "<USER_REQUEST>\nPlease run /compact after tests pass\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ok</ADDITIONAL_METADATA>";
+    const wrappedOtherCommand = "<USER_REQUEST>\n/compact-plan\n</USER_REQUEST>";
+    const unclosedTag = "<USER_REQUEST>\n/compact";
+
+    expect(isCompactCommandContent(wrappedBare)).toBe(true);
+    expect(isCompactCommandContent(wrappedAttributed)).toBe(true);
+    expect(isCompactCommandContent("/compact")).toBe(true);
+    expect(isCompactCommandContent(wrappedNonCompact)).toBe(false);
+    expect(isCompactCommandContent(wrappedOtherCommand)).toBe(false);
+    expect(isCompactCommandContent(unclosedTag)).toBe(false);
+
+    // 1. Primary JSONL transcript with wrapped /compact (and no SQLite DB at all).
+    const sinceMs = Date.parse("2026-12-25T12:00:00.000Z");
+    const checkpointAt = Date.parse("2026-12-25T12:00:05.000Z");
+    const transcriptPath = writeTranscript(UUID_A, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-25T11:55:00Z", content: wrappedNonCompact },
+      { step_index: 1, type: "USER_INPUT", status: "DONE", created_at: "2026-12-25T12:00:02Z", content: wrappedBare },
+      { step_index: 2, type: "CHECKPOINT", status: "DONE", created_at: "2026-12-25T12:00:05Z" },
+    ]);
+    expect(antigravityCompactEvidenceSince(transcriptPath, sinceMs, { sessionId: UUID_A, homeDir })).toEqual({
+      state: "compacted",
+      observedAt: checkpointAt,
+    });
+
+    // Non-compact wrapped prompt + CHECKPOINT does NOT satisfy managed /compact confirmation.
+    const nonCompactTranscript = writeTranscript(UUID_B, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: "2026-12-25T11:55:00Z", content: "hi" },
+      { step_index: 1, type: "USER_INPUT", status: "DONE", created_at: "2026-12-25T12:00:02Z", content: wrappedNonCompact },
+      { step_index: 2, type: "CHECKPOINT", status: "DONE", created_at: "2026-12-25T12:00:05Z" },
+    ]);
+    expect(antigravityCompactEvidenceSince(nonCompactTranscript, sinceMs, { sessionId: UUID_B, homeDir })).toEqual({
+      state: "not_run",
+    });
+
+    // 2. SQLite fallback with wrapped /compact inside protobuf user_response and items.
+    expect(decodeUserInputIsCompactCommand(encodeUserInputPayload(wrappedBare))).toBe(true);
+    expect(decodeUserInputIsCompactCommand(encodeUserInputPayload(wrappedAttributed, { viaItems: true }))).toBe(true);
+    expect(decodeUserInputIsCompactCommand(encodeUserInputPayload(wrappedNonCompact))).toBe(false);
+
+    const dbPath = resolveAntigravityConversationDbPath(UUID_A, { homeDir })!;
+    mkdirSync(dirname(dbPath), { recursive: true });
+    const db = new BetterSqlite3(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE trajectory_meta (cascade_id TEXT);
+        CREATE TABLE trajectory_metadata_blob (data BLOB);
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB, step_payload BLOB);
+      `);
+      db.prepare("INSERT INTO trajectory_meta (cascade_id) VALUES (?)").run(UUID_A);
+      db.prepare("INSERT INTO trajectory_metadata_blob (data) VALUES (?)").run(encodeTrajectoryMetadataBlob(UUID_A));
+      db.prepare("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)").run(
+        0, ANTIGRAVITY_DB_STEP_USER_INPUT, ANTIGRAVITY_DB_STATUS_DONE, encodeStepMetadata(sinceMs - 5_000), encodeUserInputPayload(wrappedNonCompact),
+      );
+      db.prepare("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)").run(
+        1, ANTIGRAVITY_DB_STEP_USER_INPUT, ANTIGRAVITY_DB_STATUS_DONE, encodeStepMetadata(sinceMs + 2_000), encodeUserInputPayload(wrappedBare),
+      );
+      db.prepare("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)").run(
+        2, ANTIGRAVITY_DB_STEP_CHECKPOINT, ANTIGRAVITY_DB_STATUS_DONE, encodeStepMetadata(checkpointAt), Buffer.alloc(0),
+      );
+    } finally {
+      db.close();
+    }
+    const missingTranscript = resolveAntigravityTranscriptPath(UUID_A, homeDir)!;
+    rmSync(missingTranscript, { force: true });
+    expect(antigravityCompactEvidenceSince(missingTranscript, sinceMs, { sessionId: UUID_A, homeDir })).toEqual({
+      state: "compacted",
+      observedAt: checkpointAt,
+    });
   });
 });
