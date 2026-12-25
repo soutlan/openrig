@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { SkillResource } from "./types.js";
 
-export type SkillRuntime = "claude-code" | "codex" | "pi" | "omp-tui";
+export type SkillRuntime = "claude-code" | "codex" | "pi" | "omp-tui" | "antigravity";
 
 export interface SkillDiscoveryPaths {
   runtime: SkillRuntime;
@@ -268,8 +268,11 @@ function listScanRoots(paths: SkillDiscoveryPaths): string[] {
   // separate path; e.g., from `rig up <bundle>` extraction).
   if (specInstallDir) roots.push(join(specInstallDir, "skills"));
 
-  // 3. Runtime-specific user library (Claude-only or Codex-only
+  // 3. Runtime-specific user library (Claude-only, Codex-only, or Antigravity
   // operator install).
+  if (runtime === "antigravity") {
+    roots.push(join(homedir, ".gemini", "config", "skills"));
+  }
   roots.push(join(homedir, runtimeDir, "skills"));
 
   // 4. Shared user-spec library (cross-runtime operator install via
@@ -286,7 +289,7 @@ function rootToSourceKind(root: string, paths: SkillDiscoveryPaths): SourceKind 
   if (root === rigBundled) return "rig_bundled";
   if (paths.specInstallDir && root === join(paths.specInstallDir, "skills")) return "spec_install";
   const runtimeUser = join(paths.homedir, runtimeDir, "skills");
-  if (root === runtimeUser) return "runtime_user";
+  if (root === runtimeUser || (paths.runtime === "antigravity" && root === join(paths.homedir, ".gemini", "config", "skills"))) return "runtime_user";
   return "shared_user";
 }
 

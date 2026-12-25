@@ -1182,7 +1182,7 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   );
   const ompTuiResume = new OmpTuiResumeAdapter(ompSeatLauncher, (p: string) => fs.existsSync(p));
   const antigravity = wireAntigravityRuntime({
-    openrigHome: OPENRIG_HOME, tmuxAdapter, seatLaunchEnvironment, launchPath: launchSessionEnv.PATH,
+    openrigHome: OPENRIG_HOME, db, tmuxAdapter, seatLaunchEnvironment, launchPath: launchSessionEnv.PATH,
     boundPaneForSession: session => {
       const address = sessionRegistry.resolveAddress(session);
       if (address?.sessionName !== session) return null;

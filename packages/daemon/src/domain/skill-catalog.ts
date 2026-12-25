@@ -25,7 +25,7 @@ const SAFE_TOPOLOGY_OWNER = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,255}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 
 export type SkillSelectionSource = "system" | "topology" | "project";
-export type SkillRuntime = "claude-code" | "codex" | "omp-tui";
+export type SkillRuntime = "claude-code" | "codex" | "omp-tui" | "antigravity";
 
 export interface CatalogSkill {
   id: string;
@@ -491,9 +491,15 @@ export function resolvePluginSkills(input: {
   const pluginRoot = nodePath.resolve(input.pluginRoot);
   const manifestDir = input.runtime === "claude-code" ? ".claude-plugin" : ".codex-plugin";
   const pluginType = input.pluginType ?? "auto";
-  const applies = pluginType === "auto"
-    ? existsSync(nodePath.join(pluginRoot, manifestDir, "plugin.json"))
-    : pluginType === (input.runtime === "claude-code" ? "claude" : "codex");
+  const applies = input.runtime === "antigravity"
+    ? pluginType === "auto" && (
+        existsSync(nodePath.join(pluginRoot, ".claude-plugin", "plugin.json"))
+        || existsSync(nodePath.join(pluginRoot, ".codex-plugin", "plugin.json"))
+        || existsSync(nodePath.join(pluginRoot, "skills"))
+      )
+    : pluginType === "auto"
+      ? existsSync(nodePath.join(pluginRoot, manifestDir, "plugin.json"))
+      : pluginType === (input.runtime === "claude-code" ? "claude" : "codex");
   if (!applies) return { entries, warnings };
 
   let manifest: Record<string, unknown> = {};

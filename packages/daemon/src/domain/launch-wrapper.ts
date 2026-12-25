@@ -2,7 +2,7 @@ import type Database from "better-sqlite3";
 import { isCommunityHarnessRuntime } from "./built-in-runtimes.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 
-export const LAUNCH_WRAPPER_RUNTIMES: ReadonlySet<string> = new Set(["pi", "omp-tui", "codex", "claude-code"]);
+export const LAUNCH_WRAPPER_RUNTIMES: ReadonlySet<string> = new Set(["pi", "omp-tui", "codex", "claude-code", "antigravity"]);
 
 export function isLaunchWrapperRuntime(runtime: unknown): runtime is string {
   return typeof runtime === "string" && (LAUNCH_WRAPPER_RUNTIMES.has(runtime) || (isCommunityHarnessRuntime(runtime) && runtime !== "openshell-claude"));

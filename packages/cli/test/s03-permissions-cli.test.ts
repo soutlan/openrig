@@ -38,7 +38,7 @@ describe("S03 policy permissions compatibility", () => {
     expect(policy.commands.some(c => c.name() === "work")).toBe(false);
     const select = seatCommand().commands.find(c => c.name() === "set-permissions")!;
     expect(select.description()).toContain("future managed launches");
-    expect(select.options.map(o => o.long)).toEqual(["--mode", "--rules", "--auto-mode", "--clear-auto-mode", "--codex-permissions", "--codex-profile", "--reason", "--operator", "--json"]);
+    expect(select.options.map(o => o.long)).toEqual(["--mode", "--rules", "--auto-mode", "--clear-auto-mode", "--codex-permissions", "--codex-profile", "--antigravity-permissions", "--antigravity-mcp", "--reason", "--operator", "--json"]);
   });
   it("posts a Codex envelope from its JSON file, or a profile with time for its native check, one choice at a time", async () => {
     const posts: unknown[][] = [];
@@ -93,6 +93,23 @@ describe("S03 policy permissions compatibility", () => {
     const unreadable = await capture(seatCommand(deps as never), ["seat", "set-permissions", "impl@inert", "--auto-mode", join(tmpdir(), "missing-auto-mode.json"), "--reason", "x"]);
     expect(unreadable.exit).toBe(1); expect(unreadable.errors.join(" ")).toContain("autoMode mapping");
     expect(posts).toHaveLength(3);
+  });
+  it("posts Antigravity permission rules from JSON and antigravity_mcp one choice at a time", async () => {
+    const posts: unknown[][] = [];
+    const deps = { lifecycleDeps: {
+      readFile: (p: string) => p === STATE_FILE ? JSON.stringify({ pid: 123, port: 7433, db: "inert.sqlite", startedAt: "2026-09-27T00:00:00Z" }) : null,
+      exists: (p: string) => p === STATE_FILE, isProcessAlive: () => true, fetch: async () => ({ ok: true }),
+    }, clientFactory: () => ({ post: async (...a: unknown[]) => { posts.push(a); return { status: 200, data: { ok: true, changed: true, to: null, effect: "Future launches." } }; } }) };
+    const file = join(mkdtempSync(join(tmpdir(), "agy-perms-")), "rules.json");
+    const rules = { allow: ["command(git status)"], ask: ["write_file(/etc/**)"], deny: ["command(rm -rf)"] };
+    writeFileSync(file, JSON.stringify(rules));
+    await capture(seatCommand(deps as never), ["seat", "set-permissions", "lead@inert", "--antigravity-permissions", file, "--reason", "scope"]);
+    await capture(seatCommand(deps as never), ["seat", "set-permissions", "lead@inert", "--antigravity-mcp", "none", "--reason", "no mcp"]);
+    expect(posts[0]).toEqual(["/api/seat/set-permissions/lead%40inert", { antigravityPermissions: rules, reason: "scope" }, { timeoutMs: 10_000 }]);
+    expect(posts[1]).toEqual(["/api/seat/set-permissions/lead%40inert", { antigravityMcp: "none", reason: "no mcp" }, { timeoutMs: 10_000 }]);
+    const both = await capture(seatCommand(deps as never), ["seat", "set-permissions", "lead@inert", "--antigravity-permissions", file, "--antigravity-mcp", "none", "--reason", "x"]);
+    expect(both.exit).toBe(1); expect(both.errors.join(" ")).toContain("Choose exactly one of");
+    expect(posts).toHaveLength(2);
   });
   it("seat command posts one explicit selection and preserves refusal JSON/exit", async () => {
     const posts: unknown[] = []; const response = { ok: false, code: "permission_selection_refused", message: "native options unavailable" };

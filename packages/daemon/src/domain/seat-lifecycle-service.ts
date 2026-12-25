@@ -7,6 +7,7 @@ import { communityLaunchWrapperCompatibility, isLaunchWrapperRuntime, sameLaunch
 import { resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import { readClaudePermissionRules, validateClaudePermissionRules } from "./claude-permission-rules.js";
+import { applyAntigravitySetPermissions } from "./antigravity-permissions.js";
 import { claudeAutoModeAdvisories, readClaudeAutoMode, validateClaudeAutoMode } from "./claude-auto-mode.js";
 import { clearCodexMemberPermissions, codexRigReach, codexRigReachWarning, readCodexMemberPermissions, validateCodexMemberPermissions, type CodexProfileObserver } from "./codex-member-permissions.js";
 import { seatRigReachPaths } from "./seat-launch-environment.js";
@@ -1311,7 +1312,7 @@ export class SeatLifecycleService {
     return probe.state === "present" ? { state: "yes" } : { state: "no", detail: "tmux session absent" };
   }
 
-  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; codexPermissions?: unknown; codexProfile?: string; reason: string; actor: string }): Promise<
+  async setPermissions(input: SeatSettingTarget & { mode?: string; rules?: unknown; autoMode?: unknown; codexPermissions?: unknown; codexProfile?: string; antigravityPermissions?: unknown; antigravityMcp?: string; reason: string; actor: string }): Promise<
     | { ok: true; seat: SeatDescriptor; from: unknown; to: unknown; changed: boolean; effect: string; replaced?: unknown; observation?: unknown; advisories?: string[] }
     | SeatRefusal
   > {
@@ -1323,8 +1324,15 @@ export class SeatLifecycleService {
     if ("code" in resolved) return resolved;
     const seat = this.describe(resolved);
     const runtime = resolved.entry.runtime ?? "unknown";
-    const choices = [input.mode, input.rules, input.autoMode, input.codexPermissions, input.codexProfile].filter(value => value !== undefined).length;
-    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, codex permissions or codex profile." };
+    const choices = [input.mode, input.rules, input.autoMode, input.codexPermissions, input.codexProfile, input.antigravityPermissions, input.antigravityMcp].filter(value => value !== undefined).length;
+    if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, codex permissions, codex profile, antigravity permissions or antigravity mcp." };
+    if (input.antigravityPermissions !== undefined || input.antigravityMcp !== undefined) {
+      if (runtime !== "antigravity") return { ok: false, code: "permission_selection_refused", message: "antigravity_permissions and antigravity_mcp are only supported for antigravity seats." };
+      return applyAntigravitySetPermissions({ db: this.db, eventBus: this.eventBus, seat, rules: input.antigravityPermissions, antigravityMcp: input.antigravityMcp, actor: input.actor.trim(), reason: input.reason.trim() });
+    }
+    if (runtime === "antigravity" && (input.rules !== undefined || input.mode !== undefined)) {
+      return applyAntigravitySetPermissions({ db: this.db, eventBus: this.eventBus, seat, mode: input.mode, rules: input.rules, actor: input.actor.trim(), reason: input.reason.trim() });
+    }
     if (input.autoMode !== undefined) return this.setClaudeAutoMode(seat, runtime, input.autoMode, input.actor.trim(), input.reason.trim());
     if (input.codexPermissions !== undefined) return this.setCodexPermissions(seat, runtime, input.codexPermissions, resolved.entry.cwd ?? undefined, input.actor.trim(), input.reason.trim());
     if (input.codexProfile !== undefined) return this.setCodexProfile(seat, runtime, input.codexProfile, resolved.entry.cwd ?? undefined,

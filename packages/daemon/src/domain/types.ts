@@ -1446,6 +1446,8 @@ export interface LegacyRigSpecNode {
   claudeTokenRef?: import("./claude-seat-token.js").ClaudeSeatTokenRef;
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
+  antigravityPermissions?: import("./antigravity-permissions.js").AntigravityPermissionRules;
+  antigravityMcp?: import("./antigravity-permissions.js").AntigravityMcp;
   /** Optional argv prefix wrapping local built-in Pi, Codex and Claude Code launches (`[]` explicitly clears). */
   launchWrapper?: string[];
   /** The seat's own process limits (`process_limits: { tasks_max?, memory_max? }`, #3253); `{}` explicitly clears. */
@@ -1580,6 +1582,10 @@ export interface RigSpecPodMember {
   claudeMcp?: import("./claude-mcp.js").ClaudeMcp;
   /** A Codex member's own permission envelope; the seat's live record afterwards. */
   codexPermissions?: import("./codex-member-permissions.js").CodexMemberPermissions;
+  /** Antigravity native allow/ask/deny rules, persisted in per-seat JSON (zero SQLite migrations). */
+  antigravityPermissions?: import("./antigravity-permissions.js").AntigravityPermissionRules;
+  /** Antigravity MCP opt-out (`"none"` -> `inheritMcp: false`), persisted in per-seat JSON. */
+  antigravityMcp?: import("./antigravity-permissions.js").AntigravityMcp;
   /** Optional argv prefix wrapping local built-in Pi, Codex and Claude Code launches (`[]` explicitly clears). */
   launchWrapper?: string[];
   /** The seat's own process limits (`process_limits: { tasks_max?, memory_max? }`, #3253); `{}` explicitly clears. */

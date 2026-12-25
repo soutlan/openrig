@@ -62,15 +62,36 @@ function sanitizeKey(value) {
   return value.replace(/[^a-zA-Z0-9_.@-]/g, "_");
 }
 
+function isAntigravityRuntime(argv = process.argv, env = process.env) {
+  const index = argv.indexOf("--runtime");
+  if (index >= 0 && argv[index + 1] === "antigravity") return true;
+  return firstString(env.OPENRIG_RUNTIME, env.RIGGED_RUNTIME) === "antigravity";
+}
+
+function formatBridgeOutput(eventName, text, antigravity = isAntigravityRuntime()) {
+  if (antigravity) {
+    return `${JSON.stringify({
+      injectSteps: [{ systemMessage: { systemMessage: text } }],
+    })}\n`;
+  }
+  return `${JSON.stringify({
+    continue: true,
+    hookSpecificOutput: { hookEventName: eventName, additionalContext: text },
+  })}\n`;
+}
+
 function sessionKey(payload, env = process.env) {
   const raw = firstString(
     env.OPENRIG_SESSION_NAME,
     env.RIGGED_SESSION_NAME,
     payload.session_id,
     payload.sessionId,
+    payload.conversationId,
+    payload.conversation_id,
     payload.session_name,
     payload.sessionName,
     payload.transcript_path ? path.basename(payload.transcript_path, ".jsonl") : null,
+    payload.transcriptPath ? path.basename(payload.transcriptPath, ".jsonl") : null,
   );
   return raw ? sanitizeKey(raw) : null;
 }
@@ -280,7 +301,7 @@ function premiseMatches(markerData, payload) {
   const markerSession = firstString(markerData.sessionId);
   if (!markerTranscript && !markerSession) return true; // legacy marker: no identity to gate on
   const payloadTranscript = firstString(payload.transcript_path, payload.transcriptPath);
-  const payloadSession = firstString(payload.session_id, payload.sessionId);
+  const payloadSession = firstString(payload.session_id, payload.sessionId, payload.conversationId, payload.conversation_id);
   if (markerTranscript) return payloadTranscript === markerTranscript;
   return payloadSession === markerSession;
 }
@@ -322,6 +343,10 @@ async function main() {
   if (!runsForThisSeatsProject()) return;
   const payload = parseJson(await readStdin());
   const eventName = hookEventName(payload);
+  const antigravity = isAntigravityRuntime();
+  if (antigravity && eventName === "PreInvocation" && typeof payload.invocationNum === "number" && payload.invocationNum !== 0) {
+    return;
+  }
   const found = findSentinel(payload);
   const sentinel = found && premiseMatches(found.data, payload) ? found : null;
   const job = packetJobOf(sentinel);
@@ -341,10 +366,7 @@ async function main() {
     const status = packetJobState(job);
     if (eventName === "PostCompact" || alreadyReported(job, status.state)) return;
     noteReported(job, status.state);
-    process.stdout.write(`${JSON.stringify({
-      continue: true,
-      hookSpecificOutput: { hookEventName: eventName, additionalContext: status.text },
-    })}\n`);
+    process.stdout.write(formatBridgeOutput(eventName, status.text, antigravity));
     return;
   }
 
@@ -383,13 +405,7 @@ async function main() {
   writeMarker(marker);
   removeSentinel(payload); // Expectation fulfilled — clear the sentinel so it can't false-loud later
 
-  process.stdout.write(`${JSON.stringify({
-    continue: true,
-    hookSpecificOutput: {
-      hookEventName: eventName,
-      additionalContext: context.text,
-    },
-  })}\n`);
+  process.stdout.write(formatBridgeOutput(eventName, context.text, antigravity));
 }
 
 if (require.main === module) {
@@ -400,6 +416,8 @@ module.exports = {
   boundRestoreContext,
   buildRestoreContext,
   findMarker,
+  formatBridgeOutput,
   hookEventName,
+  isAntigravityRuntime,
   parseJson,
 };
