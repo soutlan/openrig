@@ -1541,7 +1541,8 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     // OpenRig marker and is left as it is.
     try {
       const { getDaemonVersion } = await import("./domain/daemon-version.js");
-      vendorService.ensureSkillDirGlobally(nodePath.resolve(import.meta.dirname, "../assets/skills/rigs"), "rigs", getDaemonVersion(), [
+      const rigsSkillVersion = getDaemonVersion().replace(/[-+].*$/, "");
+      vendorService.ensureSkillDirGlobally(nodePath.resolve(import.meta.dirname, "../assets/skills/rigs"), "rigs", rigsSkillVersion, [
         nodePath.join(os.homedir(), ".claude", "skills"),
         nodePath.join(os.homedir(), ".agents", "skills"),
       ]);

@@ -168,6 +168,146 @@ describe("Antigravity pane classifier, prompt cards, composer draft guard, and p
     });
   });
 
+  // Live agy 1.6.4 E2E regression (ticket 015): real TUI frames use `? for shortcuts` / `/agents` /
+  // `esc to cancel` footers, bare `>` (tmux-trimmed trailing space with cursor at x=2), and
+  // `(shift+tab to cycle)` mode placeholders inside the composer (which must never be mistaken
+  // for footerRow or prompt_draft).
+  it("classifies real agy 1.6.4 live TUI frames across default/auto/accept-edits/plan modes, active turns, and agent-badge drafts (ticket 015)", () => {
+    const rule = "─".repeat(80);
+
+    // 1. Default/locked mode idle: bare `>` (tmux trimmed trailing space) + `? for shortcuts` footer.
+    const lockedIdle = [
+      "────────────────────────────────────────────────────────────",
+      "> Earlier user prompt in scrollback",
+      "",
+      "  Ready for an assignment.",
+      "",
+      rule,
+      ">",
+      rule,
+      "? for shortcuts",
+      "",
+    ].join("\n");
+    expect(classifyAntigravityPaneActivity(lockedIdle)).toMatchObject({
+      state: "agent_idle",
+      reason: "empty_composer",
+    });
+    expect(
+      inspectAntigravityComposerInput({
+        screen: lockedIdle,
+        cursor: { x: 2, y: 6, width: 80, height: 24 },
+        inMode: false,
+      }),
+    ).toMatchObject({ state: "empty", cursorAtEnd: true });
+    expect(
+      annotateAntigravityInputBox(lockedIdle, { x: 2, y: 6, width: 80, height: 24 }),
+    ).toMatchObject({ status: "empty", confidence: "high" });
+
+    // 2. Auto / Accept-edits / Plan mode placeholders must classify as empty/idle (NEVER prompt_draft
+    //    and NEVER matching the composer line as footerRow!).
+    for (const placeholder of [
+      "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+      "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+      "Plan mode: research & plan only (shift+tab to cycle)",
+    ]) {
+      const modeIdle = [
+        "────────────────────────────────────────────────────────────",
+        "> Earlier startup identity prompt that must not be read as a draft",
+        "",
+        "  Ready for an assignment.",
+        "",
+        rule,
+        `> ${placeholder}`,
+        rule,
+        "? for shortcuts",
+      ].join("\n");
+      expect(classifyAntigravityPaneActivity(modeIdle)).toMatchObject({
+        state: "agent_idle",
+        reason: "empty_composer",
+        evidence: placeholder,
+      });
+
+      const styledModeIdle = [
+        "  Ready for an assignment.",
+        `\x1b[90m${rule}`,
+        `\x1b[94m>\x1b[39m \x1b[90m${placeholder}\x1b[39m`,
+        `\x1b[90m${rule}`,
+        "? for shortcuts\x1b[39m",
+      ].join("\n");
+      expect(
+        inspectAntigravityComposerInput({
+          screen: styledModeIdle,
+          cursor: { x: 2, y: 2, width: 80, height: 24 },
+          inMode: false,
+        }),
+      ).toMatchObject({ state: "empty", cursorAtEnd: true, suggestionRows: [placeholder] });
+      expect(
+        annotateAntigravityInputBox(styledModeIdle, { x: 2, y: 2, width: 80, height: 24 }),
+      ).toMatchObject({ status: "likely-suggestion", confidence: "high" });
+    }
+
+    // 3. Active turn in Auto mode with `esc to cancel` footer -> agent_active (NOT prompt_draft).
+    const activeAuto = [
+      "● Ran 1 command (ctrl+o to expand)",
+      "⣷ Running command...",
+      rule,
+      "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+      rule,
+      "esc to cancel",
+    ].join("\n");
+    expect(classifyAntigravityPaneActivity(activeAuto)).toMatchObject({
+      state: "agent_active",
+      reason: "active_turn_indicator",
+    });
+
+    // 4. Draft typed into composer where agy 1.6.4 replaces `? for shortcuts` with `<agent> (<model> · <effort>)  /agents`.
+    const draftWithAgentFooter = [
+      "  Ready for an assignment.",
+      `\x1b[90m${rule}`,
+      "\x1b[94m>\x1b[39m unsent operator draft text",
+      `\x1b[90m${rule}`,
+      "\x1b[39m   \x1b[94mopenrig-demo-worker-a\x1b[39m \x1b[2m(Claude Sonnet 5.5 · low)\x1b[0m  \x1b[94m/agents",
+    ].join("\n");
+    expect(classifyAntigravityPaneActivity(draftWithAgentFooter)).toMatchObject({
+      state: "attention",
+      reason: "prompt_draft",
+    });
+    expect(
+      inspectAntigravityComposerInput({
+        screen: draftWithAgentFooter,
+        cursor: { x: 28, y: 2, width: 80, height: 24 },
+        inMode: false,
+      }),
+    ).toMatchObject({ state: "text", rows: ["unsent operator draft text"], cursorAtEnd: true });
+    expect(
+      annotateAntigravityInputBox(draftWithAgentFooter, { x: 28, y: 2, width: 80, height: 24 }),
+    ).toMatchObject({ status: "typed", confidence: "high" });
+
+    // 5. Live agy 1.6.4 Question card with `esc to cancel ... ⚑ 1 needs you · alt+[ agents` footer.
+    const liveQuestion = [
+      "Question",
+      rule,
+      "",
+      "Question 1/1: Pick a color",
+      "",
+      "> 1. Red",
+      "  2. Blue",
+      "  3. Write-in...",
+      "",
+      "  ↑/↓ Navigate · enter Select · esc Skip",
+      "esc to cancel                                       ⚑ 1 needs you · alt+[ agents",
+    ].join("\n");
+    expect(detectAntigravityPromptCard(liveQuestion)).toMatchObject({
+      kind: "ask_question",
+      reason: "selection_prompt",
+      allowsEscDismiss: true,
+    });
+    expect(classifyAntigravityPaneActivity(liveQuestion)).toMatchObject({
+      state: "attention",
+      reason: "selection_prompt",
+    });
+  });
+
   it("inspects composer input and annotates input box accurately for empty, placeholder, draft, and unreadable screens", () => {
     // Empty composer with cursor at start (x=2, y=2).
     const emptySnap = {

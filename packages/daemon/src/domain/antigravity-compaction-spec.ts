@@ -262,11 +262,12 @@ export function inspectAntigravityRestoreMap(input: {
     return { path: null, exists: false, matchesAttempt: false, detail: "no restore map path configured" };
   }
   const existing = readRegularUtf8File(mapPath);
-  if (existing && existing.trim().length > 0) {
+  const existingNonEmpty = Boolean(existing && existing.trim().length > 0);
+  if (existingNonEmpty && endsWithCompletionMarker(existing!, input.marker)) {
     return {
       path: mapPath,
       exists: true,
-      matchesAttempt: endsWithCompletionMarker(existing, input.marker),
+      matchesAttempt: true,
     };
   }
   const draftPath = `${mapPath}.tmp`;
@@ -274,7 +275,14 @@ export function inspectAntigravityRestoreMap(input: {
   if (draft && draft.trim().length > 0 && endsWithCompletionMarker(draft, input.marker)) {
     try {
       const parentStat = fs.lstatSync(path.dirname(mapPath));
-      if (!parentStat.isSymbolicLink() && parentStat.isDirectory()) {
+      let destSafe = true;
+      try {
+        const destStat = fs.lstatSync(mapPath);
+        if (destStat.isSymbolicLink() || !destStat.isFile()) destSafe = false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") destSafe = false;
+      }
+      if (!parentStat.isSymbolicLink() && parentStat.isDirectory() && destSafe) {
         fs.renameSync(draftPath, mapPath);
         return { path: mapPath, exists: true, matchesAttempt: true };
       }
@@ -282,6 +290,13 @@ export function inspectAntigravityRestoreMap(input: {
       // Fall back to reporting the completed draft path if atomic rename fails.
     }
     return { path: draftPath, exists: true, matchesAttempt: true };
+  }
+  if (existingNonEmpty) {
+    return {
+      path: mapPath,
+      exists: true,
+      matchesAttempt: false,
+    };
   }
   return {
     path: mapPath,
@@ -368,6 +383,13 @@ export function buildAntigravityPostCompactRestorePrompt(input: {
   nativeCompactedBeforePrep?: { observedAt: string; recapPresent: boolean; recapPath: string | null } | null;
 }): string {
   const markerPath = antigravityRestorePendingMarkerPath(input.openrigHome, input.sessionName);
+  let markerExists = false;
+  try {
+    const markerStat = fs.lstatSync(markerPath);
+    markerExists = !markerStat.isSymbolicLink() && markerStat.isFile();
+  } catch {
+    markerExists = false;
+  }
   const effectiveMapPath = input.attemptMapPath
     ?? (input.nativeCompactedBeforePrep?.recapPresent ? input.nativeCompactedBeforePrep.recapPath : null);
   const pieces = [
@@ -375,7 +397,7 @@ export function buildAntigravityPostCompactRestorePrompt(input: {
     "This is the operator-authorized OpenRig restore request after Antigravity compaction; it is not local-command stdout or hook output.",
     "Restoration is the current task. Do not wait for a future user request or task assignment before reading the required files.",
     "If you did not compact (your earlier context is still present), say so and skip the restore reading.",
-    ...(!input.nativeCompactedBeforePrep
+    ...(!input.nativeCompactedBeforePrep && markerExists
       ? [`First, check the daemon-written pending restore marker at ${markerPath}.`]
       : []),
   ];

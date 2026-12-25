@@ -18,8 +18,10 @@ import {
 import {
   ANTIGRAVITY_RESTORE_PROMPT_PREFIX,
   antigravityRestorePendingMarkerPath,
+  buildAntigravityPostCompactRestorePrompt,
   clearAntigravityRestorePendingMarker,
   createAntigravityCompactionRuntimeSpec,
+  inspectAntigravityRestoreMap,
 } from "../src/domain/antigravity-compaction-spec.js";
 import {
   ClaudeCompactionEnforcer,
@@ -583,12 +585,9 @@ describe("Antigravity compaction enforcer, ContextMonitor, routes, continuity ov
 
     // Idle composer receives restore prompt (`ANTIGRAVITY_RESTORE_PROMPT_PREFIX`, map path, threaded instruction).
     h.setPane(AGY_IDLE_PANE);
-    expect(await h.enforcer.drainPendingPostCompactStage({
-      sessionName: h.agySession,
-      cwd: h.workspaceDir,
-      runtime: "antigravity",
-      transcriptPath: h.transcriptPath,
-      sessionId: AGY_UUID,
+    expect(await h.enforcer.maybeAutoCompact({
+      ...sample,
+      usedPercentage: 22,
     })).toEqual({ triggered: true });
     expect(h.sentTexts).toHaveLength(3);
     expect(h.sentTexts[2]).toContain(ANTIGRAVITY_RESTORE_PROMPT_PREFIX);
@@ -598,12 +597,9 @@ describe("Antigravity compaction enforcer, ContextMonitor, routes, continuity ov
 
     // 6. Audit prompt follows when idle, finishing pending post-compact stages.
     h.advance(1_000);
-    expect(await h.enforcer.drainPendingPostCompactStage({
-      sessionName: h.agySession,
-      cwd: h.workspaceDir,
-      runtime: "antigravity",
-      transcriptPath: h.transcriptPath,
-      sessionId: AGY_UUID,
+    expect(await h.enforcer.maybeAutoCompact({
+      ...sample,
+      usedPercentage: 22,
     })).toEqual({ triggered: true });
     expect(h.sentTexts).toHaveLength(4);
     expect(h.sentTexts[3]).toContain("Now audit your Antigravity compaction restore");
@@ -1208,5 +1204,133 @@ describe("Antigravity compaction enforcer, ContextMonitor, routes, continuity ov
     const resB = await hUnconfirmed.enforcer.maybeAutoCompact(sampleB);
     expect(resB).toEqual({ triggered: false, reason: "no_compact_boundary" });
     expect(existsSync(markerPathB)).toBe(false);
+  });
+
+  // PR #5 P3-2, P3-3, P3-4 polish regressions.
+  it("P3-2: skips inspectDurableRecap when restoreCarry.skipMap is set so --skip-map never fires missingRecap", async () => {
+    const h = setup({ agyEnabled: true, agyThreshold: 80 });
+    vi.spyOn(Date, "now").mockImplementation(() => h.getNow());
+    const onMissingRecap = vi.fn();
+    const spec = createAntigravityCompactionRuntimeSpec({ homeDir: h.userHomeDir, now: () => h.getNow() });
+    const inspectSpy = vi.spyOn(spec, "inspectDurableRecap");
+    const enforcer = new ClaudeCompactionEnforcer(h.settingsStore, h.transport, {
+      spec,
+      openrigHome: h.homeDir,
+      daemonInstance: "daemon-p3-2",
+      now: () => h.getNow(),
+      sleep: async (ms) => { h.advance(ms); },
+      compactSignalSince: createAntigravityCompactSignalSince({
+        db: h.db,
+        homeDir: h.userHomeDir,
+        resolveSessionContext: () => ({ sessionId: AGY_UUID, transcriptPath: h.transcriptPath }),
+      }),
+      compactTranscriptEvidence: (p, sinceMs, sid) => antigravityCompactEvidenceSince(p, sinceMs, { sessionId: sid, homeDir: h.userHomeDir }),
+      compactSignalWaitMs: 30_000,
+      compactSendIdleWaitMs: 50,
+      postCompactSendWaitMs: 50,
+      resolveOccupantGeneration: () => "gen-agy-1",
+      onMissingRecap,
+    });
+
+    const trigger = await enforcer.triggerManualCompact({
+      sessionName: h.agySession,
+      cwd: h.workspaceDir,
+      runtime: "antigravity",
+      sessionId: AGY_UUID,
+      transcriptPath: h.transcriptPath,
+    }, { operatorInitiated: true, skipMap: true });
+    expect(trigger).toMatchObject({ triggered: true, stage: "compact-sent" });
+    expect(h.sentTexts.at(-1)).toBe("/compact");
+
+    h.advance(1_000);
+    h.appendTranscript({ step_index: 1, type: "USER_INPUT", status: "DONE", created_at: new Date(h.getNow()).toISOString(), content: "/compact" });
+    h.advance(1_000);
+    h.appendTranscript({ step_index: 2, type: "CHECKPOINT", status: "DONE", created_at: new Date(h.getNow()).toISOString() });
+    h.recordStopEvent("TERMINAL_CUSTOM_HOOK");
+    h.advance(500);
+
+    expect(await enforcer.drainPendingPostCompactStage({
+      sessionName: h.agySession,
+      cwd: h.workspaceDir,
+      runtime: "antigravity",
+      transcriptPath: h.transcriptPath,
+      sessionId: AGY_UUID,
+    })).toEqual({ triggered: true });
+    expect(inspectSpy).not.toHaveBeenCalled();
+    expect(onMissingRecap).not.toHaveBeenCalled();
+    expect(h.sentTexts.at(-1)).toContain("--skip-map");
+  });
+
+  it("P3-3: inspectAntigravityRestoreMap prefers completed <mapPath>.tmp over an existing unmarked/partial mapPath", () => {
+    const h = setup();
+    const mapPath = join(h.root, "restore-map.md");
+    const marker = "OPENRIG_COMPACT_DONE attempt=abc";
+    writeFileSync(mapPath, "# Partial or previous attempt map without completion marker\n", "utf8");
+    writeFileSync(`${mapPath}.tmp`, `# Completed current attempt map\n${marker}\n`, "utf8");
+
+    const inspected = inspectAntigravityRestoreMap({ mapPath, marker });
+    expect(inspected).toEqual({ path: mapPath, exists: true, matchesAttempt: true });
+    expect(readFileSync(mapPath, "utf8")).toContain("# Completed current attempt map");
+    expect(existsSync(`${mapPath}.tmp`)).toBe(false);
+  });
+
+  it("P3-4: rewrites the restore marker cleanly when late confirmation re-seeds after no_compact_boundary, and omits stale marker line if absent", async () => {
+    const h = setup({ agyEnabled: true, agyThreshold: 80, compactSignalWaitMs: 5_000 });
+    vi.spyOn(Date, "now").mockImplementation(() => h.getNow());
+    const sample = {
+      nodeId: h.agyNodeId,
+      sessionName: h.agySession,
+      cwd: h.workspaceDir,
+      runtime: "antigravity" as const,
+      usedPercentage: 84,
+      sampledAt: new Date(h.getNow()).toISOString(),
+      transcriptPath: h.transcriptPath,
+      sessionId: AGY_UUID,
+    };
+
+    expect(await h.enforcer.maybeAutoCompact(sample)).toEqual({ triggered: true });
+    const prep = h.enforcer.getPreparationState(h.agySession)!;
+    writeFileSync(`${prep.mapPath}.tmp`, `# Late-confirmed map\n${prep.marker}\n`, "utf8");
+    expect(await h.enforcer.maybeAutoCompact(sample)).toEqual({ triggered: true });
+
+    const markerPath = antigravityRestorePendingMarkerPath(h.homeDir, h.agySession);
+    expect(existsSync(markerPath)).toBe(true);
+
+    // Timeout -> failCompactWithoutBoundary removes the marker and starts the late-signal watch.
+    h.advance(10_000);
+    expect(await h.enforcer.maybeAutoCompact(sample)).toEqual({ triggered: false, reason: "no_compact_boundary" });
+    expect(existsSync(markerPath)).toBe(false);
+
+    // Late CHECKPOINT arrives within lateCompactSignalWatchMs -> re-seed rewrites the marker cleanly!
+    h.advance(2_000);
+    h.appendTranscript({ step_index: 1, type: "USER_INPUT", status: "DONE", created_at: new Date(h.getNow()).toISOString(), content: "/compact" });
+    h.advance(1_000);
+    h.appendTranscript({ step_index: 2, type: "CHECKPOINT", status: "DONE", created_at: new Date(h.getNow()).toISOString() });
+    h.advance(500);
+
+    expect(await h.enforcer.maybeAutoCompact({
+      ...sample,
+      usedPercentage: 22,
+    })).toEqual({ triggered: true });
+    expect(existsSync(markerPath)).toBe(true);
+    const rewritten = JSON.parse(readFileSync(markerPath, "utf8"));
+    expect(rewritten).toMatchObject({
+      runtime: "antigravity",
+      managedRefocusPending: true,
+      attemptId: prep.attemptId,
+      restoreMapPath: prep.mapPath,
+    });
+    expect(h.sentTexts[2]).toContain(`First, check the daemon-written pending restore marker at ${markerPath}.`);
+
+    // Direct helper check: when marker file is absent, the stale marker line is omitted.
+    rmSync(markerPath, { force: true });
+    const promptWithoutMarker = buildAntigravityPostCompactRestorePrompt({
+      sessionName: h.agySession,
+      openrigHome: h.homeDir,
+      attemptMapPath: prep.mapPath,
+      transcriptPath: h.transcriptPath,
+      sessionId: AGY_UUID,
+    });
+    expect(promptWithoutMarker).not.toContain("First, check the daemon-written pending restore marker");
   });
 });

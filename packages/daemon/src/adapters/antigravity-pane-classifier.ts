@@ -174,9 +174,14 @@ const AGY_PLACEHOLDER_PATTERNS: readonly RegExp[] = [
   /^@ to mention\b/i,
   /^\/ for commands\b/i,
   /^Type your message(?:\.\.\.|…)?$/i,
+  /^(?:Auto|Accept-edits|Plan|Default|Bypass|Yolo)(?:\s+mode)?:\s+.+\(shift\+tab to cycle\)$/i,
 ];
 
 const AGY_FOOTER_PATTERNS: readonly RegExp[] = [
+  /^\?\s+for shortcuts\b/i,
+  /(?:^|\s)\/agents\b/i,
+  /^esc to cancel\b/i,
+  /\balt\+\[\s*agents\b/i,
   /\b(?:accept-edits|request-review|bypass|yolo|auto\s*\(sandbox\)|sandbox)\b/i,
   /\bshift\+tab\b.*\b(?:mode|cycle)\b/i,
   /\bctrl\+c\b/i,
@@ -250,30 +255,25 @@ function stripBoxRightWall(line: string, boxed: boolean): string {
  * Locate the live bottom-anchored Antigravity composer region in a screen capture.
  * Returns null if no recognized `agy` composer structure exists on screen.
  */
-function locateAntigravityComposer(plainLines: readonly string[]): LocatedComposer | null {
+function locateAntigravityComposer(
+  plainLines: readonly string[],
+  cursor?: CursorPosition | null,
+): LocatedComposer | null {
   // Trim trailing blank lines to find the active bottom band.
   let bottom = plainLines.length - 1;
   while (bottom >= 0 && plainLines[bottom]!.trim() === "") bottom--;
   if (bottom < 0) return null;
 
-  // Footer sits in the last 1-3 non-blank lines.
+  // Footer lines sit strictly below any closing composer rule or prompt line (at most 4 rows
+  // above bottom). Never scan past a rule or prompt glyph when identifying footerRow so mode
+  // placeholders inside the composer (e.g. `> Auto mode: ... (shift+tab to cycle)`) can never
+  // be mistaken for the footer.
   let footerRow: number | null = null;
-  for (let i = bottom; i >= Math.max(0, bottom - 3); i--) {
-    if (isAntigravityFooterLine(plainLines[i]!)) {
-      footerRow = i;
-      break;
-    }
-  }
-
-  // Scan upward from just above footer (or bottom) for a closing border or prompt line.
-  const searchEnd = footerRow !== null ? footerRow - 1 : bottom;
-  if (searchEnd < 0) return null;
-
-  // Case A: Framed / boxed composer (closing rule or box bottom above the footer).
   let closeRow = -1;
   let boxed = false;
-  for (let i = searchEnd; i >= Math.max(0, searchEnd - 3); i--) {
-    const trimmed = plainLines[i]!.trim();
+  for (let i = bottom; i >= Math.max(0, bottom - 4); i--) {
+    const line = plainLines[i]!;
+    const trimmed = line.trim();
     if (!trimmed) continue;
     if (AGY_BOX_BOTTOM_RE.test(trimmed)) {
       closeRow = i;
@@ -285,9 +285,19 @@ function locateAntigravityComposer(plainLines: readonly string[]): LocatedCompos
       boxed = false;
       break;
     }
-    break;
+    if (isComposerPromptLine(line)) break;
+    if (footerRow === null && isAntigravityFooterLine(line)) {
+      footerRow = i;
+    }
   }
 
+  // Only treat a bottom rule as a live composer frame when either it sits at the bottom line
+  // or a recognized Antigravity footer appears below it.
+  if (closeRow > 0 && footerRow === null && closeRow !== bottom) {
+    closeRow = -1;
+  }
+
+  // Case A: Framed / boxed composer (closing rule or box bottom above the footer).
   if (closeRow > 0) {
     let openRow = -1;
     const indentOf = (line: string) => line.length - line.trimStart().length;
@@ -302,19 +312,23 @@ function locateAntigravityComposer(plainLines: readonly string[]): LocatedCompos
       if (indentOf(plainLines[i]!) <= indentOf(close) && (/\s/.test(trimmed) || trimmed.length === close.trim().length)) break;
     }
     if (openRow >= 0 && openRow + 1 < closeRow) {
-      const firstLine = plainLines[openRow + 1]!;
+      const firstRow = openRow + 1;
+      const firstLine = plainLines[firstRow]!;
       const match = AGY_PROMPT_GLYPH_RE.exec(firstLine.trimStart());
       if (match && !AGY_NUMBERED_CHOICE_RE.test(firstLine.trim())) {
         const leadingIndent = firstLine.length - firstLine.trimStart().length;
         const wallPrefix = match[1] ?? "";
         const glyph = match[2]!;
         const afterGlyphIdx = leadingIndent + wallPrefix.length + glyph.length;
-        const hasSpace = firstLine[afterGlyphIdx] === " ";
+        // tmux capture-pane trims trailing whitespace on empty prompt lines (`>`), while agy
+        // places the cursor one space after the prompt glyph (`x === afterGlyphIdx + 1`).
+        const hasSpace = firstLine[afterGlyphIdx] === " "
+          || (firstLine.length === afterGlyphIdx && (!cursor || cursor.y !== firstRow || cursor.x >= afterGlyphIdx + 1));
         const startCol = afterGlyphIdx + (hasSpace ? 1 : 0);
         const rows: string[] = [];
-        for (let r = openRow + 1; r < closeRow; r++) {
+        for (let r = firstRow; r < closeRow; r++) {
           const line = stripBoxRightWall(plainLines[r]!, boxed);
-          if (r === openRow + 1) {
+          if (r === firstRow) {
             rows.push(line.slice(startCol));
           } else {
             const stripped = boxed ? line.replace(/^\s*[│┃║]\s?/, "") : line;
@@ -327,7 +341,7 @@ function locateAntigravityComposer(plainLines: readonly string[]): LocatedCompos
         const nonEmpty = rows.filter((r) => r.trim().length > 0);
         const placeholder = nonEmpty.length === 1 && isAntigravityPlaceholder(nonEmpty[0]!) ? nonEmpty[0]!.trim() : null;
         return {
-          firstRow: openRow + 1,
+          firstRow,
           lastRow: closeRow - 1,
           startCol,
           framed: true,
@@ -343,7 +357,8 @@ function locateAntigravityComposer(plainLines: readonly string[]): LocatedCompos
   }
 
   // Case B: Unframed prompt line directly above a recognized `agy` footer.
-  if (footerRow !== null) {
+  const searchEnd = footerRow !== null ? footerRow - 1 : bottom;
+  if (footerRow !== null && searchEnd >= 0) {
     for (let i = searchEnd; i >= Math.max(0, searchEnd - 8); i--) {
       const line = plainLines[i]!;
       const trimmed = line.trim();
@@ -355,7 +370,8 @@ function locateAntigravityComposer(plainLines: readonly string[]): LocatedCompos
       const wallPrefix = match[1] ?? "";
       const glyph = match[2]!;
       const afterGlyphIdx = leadingIndent + wallPrefix.length + glyph.length;
-      const hasSpace = line[afterGlyphIdx] === " ";
+      const hasSpace = line[afterGlyphIdx] === " "
+        || (line.length === afterGlyphIdx && (!cursor || cursor.y !== i || cursor.x >= afterGlyphIdx + 1));
       const startCol = afterGlyphIdx + (hasSpace ? 1 : 0);
       const rows: string[] = [];
       let lastRow = i;
@@ -393,7 +409,7 @@ function locateAntigravityComposer(plainLines: readonly string[]): LocatedCompos
  */
 export function detectAntigravityPromptCard(paneContent: string, cursor?: CursorPosition | null): AntigravityPromptCard | null {
   const screenLines = stripAntigravityAnsi(paneContent).replace(/\r\n/g, "\n").split("\n");
-  const composer = locateAntigravityComposer(screenLines);
+  const composer = locateAntigravityComposer(screenLines, cursor);
   const draft = composer?.framed && !composer.emptyOrPlaceholder && (!cursor || (cursor.y >= composer.firstRow && cursor.y <= composer.lastRow))
     ? composer : null;
   const plainLines = draft ? screenLines.map((line, row) => row >= draft.firstRow && row <= draft.lastRow ? "" : line) : screenLines;
@@ -582,7 +598,7 @@ export function classifyAntigravityPaneActivity(
   }
 
   // 2. Check for active turn indicators in the trailing band (above/around composer).
-  const composer = locateAntigravityComposer(plainLines);
+  const composer = locateAntigravityComposer(plainLines, options.composerSnapshot?.cursor);
   const statusWindowEnd = composer ? composer.firstRow : plainLines.length;
   const statusWindowStart = Math.max(0, statusWindowEnd - 8);
   const statusBand = plainLines.slice(statusWindowStart, Math.min(plainLines.length, (composer?.footerRow ?? plainLines.length) + 1));
@@ -680,7 +696,7 @@ export function inspectAntigravityComposerInput(snapshot: ComposerSnapshot | nul
     return unknownComposerInput("active_prompt_card", snapshot.cursor);
   }
 
-  const composer = locateAntigravityComposer(plainLines);
+  const composer = locateAntigravityComposer(plainLines, snapshot.cursor);
   if (!composer) {
     return unknownComposerInput("unrecognized_composer", snapshot.cursor);
   }
@@ -807,7 +823,7 @@ export function inspectAntigravityOverrideTarget(
   if (!snapshot || input.unknownReason !== "active_prompt_card") return { target: "composer", input };
   const plainLines = stripAntigravityAnsi(snapshot.screen).replace(/\r\n/g, "\n").split("\n");
   const card = detectAntigravityPromptCard(plainLines.join("\n"), snapshot.cursor);
-  const composer = locateAntigravityComposer(plainLines);
+  const composer = locateAntigravityComposer(plainLines, snapshot.cursor);
   if (!card) return { target: "composer", input };
   if (composer && !composer.emptyOrPlaceholder) {
     return { target: "composer", input: card.endLine < composer.firstRow
@@ -859,7 +875,7 @@ export function annotateAntigravityInputBox(
     return mk("no-input-box", "high", "An Antigravity interactive prompt card is active rather than the composer.", null, null, ["active prompt card"]);
   }
 
-  const composer = locateAntigravityComposer(plainLines);
+  const composer = locateAntigravityComposer(plainLines, cursor);
   if (!composer) {
     return mk("no-input-box", "unknown", "No Antigravity input box was recognized on the screen.");
   }
