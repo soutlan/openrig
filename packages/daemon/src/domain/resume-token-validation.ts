@@ -11,7 +11,7 @@
 
 import { usableCommunityNativeRef } from "./community-harness-launch-result.js";
 
-export type ResumeType = "claude_id" | "codex_id" | "pi_session_file" | "omp_session_file" | "omp_tui_session_file";
+export type ResumeType = "claude_id" | "codex_id" | "pi_session_file" | "omp_session_file" | "omp_tui_session_file" | "antigravity_id";
 export type CommunityResumeType = `community:${string}`;
 
 export interface ResumeTokenValidationOk {
@@ -53,6 +53,7 @@ export function resumeTypeForRuntime(runtime: string | null): ResumeType | null 
   if (runtime === "pi") return "pi_session_file";
   if (runtime === "omp-tui") return "omp_tui_session_file";
   if (runtime === "omp") return "omp_session_file";
+  if (runtime === "antigravity") return "antigravity_id";
   return null;
 }
 
@@ -129,7 +130,7 @@ export function validateResumeToken(
   if (!resumeType) {
     return {
       ok: false,
-      error: `set-resume-token is not supported for runtime "${runtime ?? "unknown"}" (only claude-code, codex, pi, and omp have resume tokens).`,
+      error: `set-resume-token is not supported for runtime "${runtime ?? "unknown"}" (only claude-code, codex, pi, omp, and antigravity have resume tokens).`,
     };
   }
   if (typeof rawToken !== "string") {

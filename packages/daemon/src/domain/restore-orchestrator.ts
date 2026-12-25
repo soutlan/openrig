@@ -303,6 +303,7 @@ export interface RestoreOrchestratorDeps {
   piResume?: PiResumeAdapter;
   ompResume?: OmpResumeAdapter;
   ompTuiResume?: OmpTuiResumeAdapter;
+  antigravityResume?: import("../adapters/antigravity-resume.js").AntigravityResumeAdapter;
   transcriptStore?: TranscriptStore;
   serviceOrchestrator?: import("./service-orchestrator.js").ServiceOrchestrator;
   listProcesses?: () => Promise<Array<{ pid: number; ppid: number; command: string }>>;
@@ -392,6 +393,7 @@ export class RestoreOrchestrator {
   private piResume: PiResumeAdapter | null;
   private ompTuiResume: OmpTuiResumeAdapter | null;
   private ompResume: OmpResumeAdapter | null;
+  private antigravityResume: import("../adapters/antigravity-resume.js").AntigravityResumeAdapter | null;
   private transcriptStore: TranscriptStore | null;
   private serviceOrchestrator: import("./service-orchestrator.js").ServiceOrchestrator | null;
   private listProcesses: (() => Promise<Array<{ pid: number; ppid: number; command: string }>>) | undefined;
@@ -445,6 +447,7 @@ export class RestoreOrchestrator {
     this.piResume = deps.piResume ?? null;
     this.ompTuiResume = deps.ompTuiResume ?? null;
     this.ompResume = deps.ompResume ?? null;
+    this.antigravityResume = deps.antigravityResume ?? null;
     this.transcriptStore = deps.transcriptStore ?? null;
     this.serviceOrchestrator = deps.serviceOrchestrator ?? null;
     this.listProcesses = deps.listProcesses;
@@ -3709,6 +3712,7 @@ export class RestoreOrchestrator {
     try {
       const runtime = this.claudeResume.canResume(resumeType, resumeToken) ? "claude-code"
         : this.codexResume.canResume(resumeType, resumeToken) ? "codex"
+        : this.antigravityResume?.canResume(resumeType, resumeToken) ? "antigravity"
         : this.ompTuiResume?.canResume(resumeType, resumeToken) ? "omp-tui" : this.ompResume?.canResume(resumeType, resumeToken) ? "omp" : "pi";
       const override = new NativePermissionStore(this.db).launchOverride(nodeId, runtime);
       automaticPermissionFallback = override.automaticPermissionFallback;
@@ -3877,6 +3881,17 @@ export class RestoreOrchestrator {
       if (result.code === "attention_required") {
         return { kind: "attention_required", message: result.message, evidence: (result as { evidence?: string }).evidence };
       }
+      return { kind: "failed", message: result.message };
+    }
+    if (this.antigravityResume?.canResume(resumeType, resumeToken)) {
+      const result = await this.antigravityResume.resume(sessionName, resumeType, resumeToken, cwd, model, resolvedPosture, effort, launchWrapper, { nodeId, generation: launchGeneration });
+      if (result.ok) {
+        for (const note of result.warnings ?? []) warnings?.push(`${sessionName}: ${note}`);
+        if (result.appliedLaunch && launchGeneration) this.appliedLaunchStore.recordGeneration(launchGeneration, result.appliedLaunch);
+        return { kind: "resumed" };
+      }
+      if (result.code === "retry_fresh") return { kind: "retry_fresh" };
+      if (result.code === "attention_required") return { kind: "attention_required", message: result.message, evidence: (result as { evidence?: string }).evidence };
       return { kind: "failed", message: result.message };
     }
 
