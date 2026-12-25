@@ -885,4 +885,131 @@ describe("Codex pre-compaction preparation (ticket 010)", () => {
 
     expect(readInputBox(stagedCompactFramed, "codex", "/compact")).toBe("exact");
   });
+
+  it("detects, reports, and recovers from native compaction during a busy turn that deferred preparation", async () => {
+    const h = setup({ codexEnabled: true, codexThreshold: 85 });
+    vi.spyOn(Date, "now").mockImplementation(() => h.getNow());
+    h.writeRecap("# Prior durable recap\n\n- Continuing active assignment.\n");
+
+    // Seat crosses 90% mid-turn: preparation is deferred without typing, while attempt is recorded as sending.
+    h.setPane(CODEX_RUNNING_PANE);
+    const highRes = await h.enforcer.maybeAutoCompact({
+      nodeId: h.codexNodeId,
+      sessionName: h.codexSession,
+      cwd: h.workspaceDir,
+      runtime: "codex",
+      usedPercentage: 90,
+      sampledAt: new Date(h.getNow()).toISOString(),
+      transcriptPath: h.rolloutPath,
+      sessionId: h.conversationId,
+    });
+    expect(highRes).toEqual({ triggered: false, reason: "waiting_for_idle" });
+    expect(h.sentTexts).toHaveLength(0);
+    expect(h.enforcer.getPreparationState(h.codexSession)?.status).toBe("sending");
+
+    // Codex natively compacts during that busy turn, dropping usage to 18%, then returns idle.
+    h.advance(5_000);
+    h.appendRollout({ timestamp: new Date(h.getNow()).toISOString(), type: "compacted", payload: { message: "" } });
+    h.advance(1_000);
+    h.setPane(CODEX_IDLE_PANE);
+
+    const lowRes = await h.enforcer.maybeAutoCompact({
+      nodeId: h.codexNodeId,
+      sessionName: h.codexSession,
+      cwd: h.workspaceDir,
+      runtime: "codex",
+      usedPercentage: 18,
+      sampledAt: new Date(h.getNow()).toISOString(),
+      transcriptPath: h.rolloutPath,
+      sessionId: h.conversationId,
+    });
+    expect(lowRes).toEqual({ triggered: true });
+    expect(h.enforcer.getEarlyNativeCompaction(h.codexSession)).toMatchObject({ recapPresent: true });
+    expect(h.sentTexts).toHaveLength(1);
+    expect(h.sentTexts[0]).toContain("OpenRig post-compaction recovery for this Codex seat.");
+    expect(h.sentTexts[0]).not.toContain("/compact");
+
+    // Wait for async onNativeCompactedBeforePrep queue notice.
+    const attemptId = h.enforcer.getEarlyNativeCompaction(h.codexSession)!.attemptId;
+    await vi.waitFor(() => {
+      const notice = h.queueRepo.getById(`qitem-compaction-early-native-${attemptId}`);
+      expect(notice).not.toBeNull();
+      expect(notice?.summary).toContain("latest durable recap available");
+    });
+  });
+
+  it("detects, reports, and recovers from native compaction after an uncancelled automatic preparation stops at its deadline", async () => {
+    const h = setup({ codexEnabled: true, codexThreshold: 85 });
+    vi.spyOn(Date, "now").mockImplementation(() => h.getNow());
+    h.setPane(CODEX_IDLE_PANE);
+
+    const highSample = {
+      nodeId: h.codexNodeId,
+      sessionName: h.codexSession,
+      cwd: h.workspaceDir,
+      runtime: "codex" as const,
+      usedPercentage: 88,
+      sampledAt: new Date(h.getNow()).toISOString(),
+      transcriptPath: h.rolloutPath,
+      sessionId: h.conversationId,
+    };
+    expect(await h.enforcer.maybeAutoCompact(highSample)).toEqual({ triggered: true });
+    expect(h.sentTexts).toHaveLength(1);
+
+    // Let the automatic 25-minute preparation deadline expire (status becomes stopped, not cancelled, compact not_sent).
+    h.advance(26 * 60_000);
+    h.enforcer.reconcilePreparations();
+    expect(h.enforcer.getPreparationState(h.codexSession)?.status).toBe("stopped");
+
+    // Codex natively compacts afterwards without a recap, dropping usage to 20%.
+    h.advance(2_000);
+    h.appendRollout({ timestamp: new Date(h.getNow()).toISOString(), type: "compacted", payload: { message: "" } });
+    h.advance(1_000);
+
+    const recoverRes = await h.enforcer.maybeAutoCompact({
+      ...highSample,
+      usedPercentage: 20,
+      sampledAt: new Date(h.getNow()).toISOString(),
+    });
+    expect(recoverRes).toEqual({ triggered: true });
+    expect(h.enforcer.getEarlyNativeCompaction(h.codexSession)).toMatchObject({ recapPresent: false });
+    expect(h.enforcer.getMissingRecap(h.codexSession)).toBeTruthy();
+    expect(h.sentTexts).toHaveLength(2);
+    expect(h.sentTexts[1]).toContain("OpenRig post-compaction recovery for this Codex seat.");
+
+    const stoppedAttemptId = h.enforcer.getEarlyNativeCompaction(h.codexSession)!.attemptId;
+    await vi.waitFor(() => {
+      const notice = h.queueRepo.getById(`qitem-compaction-early-native-${stoppedAttemptId}`);
+      expect(notice).not.toBeNull();
+      expect(notice?.summary).toContain("NO durable RECAP.md found");
+    });
+  });
+
+  it("preserves a draft that appears between idle check and preparation paste instead of typing over it", async () => {
+    const h = setup({ codexEnabled: true, codexThreshold: 85, deliverOverDraft: true });
+    vi.spyOn(Date, "now").mockImplementation(() => h.getNow());
+
+    // Idle preflight passes, but a draft appears in the composer before paste.
+    h.setPane(CODEX_IDLE_PANE);
+    h.setStyledPaneOverride(CODEX_DRAFT_PANE);
+    const sample = {
+      nodeId: h.codexNodeId,
+      sessionName: h.codexSession,
+      cwd: h.workspaceDir,
+      runtime: "codex" as const,
+      usedPercentage: 87,
+      sampledAt: new Date(h.getNow()).toISOString(),
+      transcriptPath: h.rolloutPath,
+      sessionId: h.conversationId,
+    };
+    expect(await h.enforcer.maybeAutoCompact(sample)).toEqual({ triggered: false, reason: "waiting_for_idle" });
+    expect(h.sentTexts).toHaveLength(0);
+    expect(h.enforcer.getPreparationState(h.codexSession)?.status).toBe("sending");
+
+    // Once the draft clears, preparation delivers cleanly.
+    h.setStyledPaneOverride(null);
+    expect(await h.enforcer.maybeAutoCompact(sample)).toEqual({ triggered: true });
+    expect(h.sentTexts).toHaveLength(1);
+    expect(h.sentTexts[0]).toContain("rig context recap-write --file");
+  });
 });

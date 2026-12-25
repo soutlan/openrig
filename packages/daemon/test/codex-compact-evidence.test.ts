@@ -104,4 +104,22 @@ describe("codexCompactEvidenceSince", () => {
     expect(evidence.state).toBe("unknown");
     if (evidence.state === "unknown") expect(evidence.detail).toMatch(/tail does not reach back/i);
   });
+
+  it("parses session_meta lines larger than 64 KiB (up to 1 MiB) cleanly", () => {
+    const sinceMs = Date.parse("2026-12-25T10:00:00.000Z");
+    const largePrompt = "é".repeat(40_000); // > 75 KiB UTF-8, straddles 64 KiB boundary with multi-byte chars
+    const file = writeRollout("rollout-large-meta.jsonl", [
+      {
+        timestamp: "2026-12-25T09:50:00.000Z",
+        type: "session_meta",
+        payload: { id: "thread-large-meta", base_instructions: largePrompt },
+      },
+      { timestamp: "2026-12-25T10:00:05.000Z", type: "compacted", payload: { message: "" } },
+    ]);
+
+    expect(codexCompactEvidenceSince(file, sinceMs, { sessionId: "thread-large-meta" })).toEqual({
+      state: "compacted",
+      observedAt: Date.parse("2026-12-25T10:00:05.000Z"),
+    });
+  });
 });
