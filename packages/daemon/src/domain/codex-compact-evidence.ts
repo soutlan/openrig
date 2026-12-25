@@ -21,7 +21,8 @@ import type { CompactTranscriptEvidence } from "./compact-transcript-evidence.js
  *   `sinceMs`; otherwise returns `unknown`.
  */
 export const CODEX_COMPACT_EVIDENCE_MAX_BYTES_DEFAULT = 8 * 1024 * 1024;
-const SESSION_META_HEAD_BYTES = 64 * 1024;
+const SESSION_META_CHUNK_BYTES = 64 * 1024;
+const SESSION_META_MAX_HEAD_BYTES = 1024 * 1024;
 
 interface CodexRolloutEntry {
   type?: unknown;
@@ -33,7 +34,7 @@ interface CodexRolloutEntry {
   };
 }
 
-function readRangeUtf8(fd: number, start: number, length: number): string {
+function readRangeBuffer(fd: number, start: number, length: number): Buffer {
   const buffer = Buffer.alloc(length);
   let read = 0;
   while (read < length) {
@@ -41,7 +42,11 @@ function readRangeUtf8(fd: number, start: number, length: number): string {
     if (n <= 0) break;
     read += n;
   }
-  return buffer.subarray(0, read).toString("utf8");
+  return buffer.subarray(0, read);
+}
+
+function readRangeUtf8(fd: number, start: number, length: number): string {
+  return readRangeBuffer(fd, start, length).toString("utf8");
 }
 
 function parseEntryTimestamp(entry: CodexRolloutEntry): number {
@@ -49,7 +54,15 @@ function parseEntryTimestamp(entry: CodexRolloutEntry): number {
 }
 
 function readSessionMeta(fd: number, size: number): { id: string | null; timestamp: number } {
-  const headText = readRangeUtf8(fd, 0, Math.min(size, SESSION_META_HEAD_BYTES));
+  const maxHead = Math.min(size, SESSION_META_MAX_HEAD_BYTES);
+  let headLength = Math.min(maxHead, SESSION_META_CHUNK_BYTES);
+  const chunks: Buffer[] = [readRangeBuffer(fd, 0, headLength)];
+  while (headLength < maxHead && !chunks[chunks.length - 1]!.includes(0x0a)) {
+    const nextLength = Math.min(maxHead, headLength * 2);
+    chunks.push(readRangeBuffer(fd, headLength, nextLength - headLength));
+    headLength = nextLength;
+  }
+  const headText = Buffer.concat(chunks).toString("utf8");
   const lines = headText.split("\n");
   for (const line of lines) {
     if (!line.trim()) continue;

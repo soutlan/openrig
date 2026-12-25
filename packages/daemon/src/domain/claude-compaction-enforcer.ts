@@ -1409,16 +1409,26 @@ export class ClaudeCompactionEnforcer {
       return null;
     }
     // Runtimes where sending a normal message while running interrupts or redirects the active turn (e.g. Codex)
-    // gate automatic preparation start/delivery on an idle seat with no pending permission prompt.
+    // gate automatic preparation delivery on an idle seat with no pending permission prompt.
+    // Do NOT gate when no attempt exists yet: creating and persisting the `sending` attempt first allows
+    // `detectAndHandleEarlyNativeCompaction` to catch a native compaction that occurs during the busy turn
+    // while `deliverPreparation` holds delivery without typing anything.
     if (this.spec.requireIdleForPreparation && !this.triggeredAboveThreshold.has(session)) {
-      const needsPrepDelivery = !attempt
-        || (attempt.mode === "automatic" && attempt.status === "sending")
+      const needsPrepDelivery = !!attempt && (
+        (attempt.mode === "automatic" && attempt.status === "sending")
         || (attempt.status === "stopped" && attempt.stoppedAt !== undefined && !attempt.cancelled
-          && attempt.compact === "not_sent" && this.now() - attempt.stoppedAt >= this.autoRetryAfterStopMs);
+          && attempt.compact === "not_sent" && this.now() - attempt.stoppedAt >= this.autoRetryAfterStopMs)
+      );
       if (needsPrepDelivery) {
         let idle: { ok: boolean };
-        try { idle = await this.sessionTransport.waitUntilIdle(session, CAPTURE_READABLE_BUDGET_MS, undefined, { singleObservation: true, allowDraft: true }); }
-        catch { idle = { ok: false }; }
+        try {
+          idle = await this.sessionTransport.waitUntilIdle(session, CAPTURE_READABLE_BUDGET_MS, undefined, {
+            singleObservation: true,
+            ...(this.spec.requireEmptyComposerForCompact ? {} : { allowDraft: true }),
+          });
+        } catch {
+          idle = { ok: false };
+        }
         if (!idle.ok) return { triggered: false, reason: "waiting_for_idle" };
       }
     }
@@ -2105,7 +2115,8 @@ export class ClaudeCompactionEnforcer {
   ): boolean {
     if (!this.spec.detectNativeCompactionBeforePrep) return false;
     if (attempt.compact !== "not_sent" || attempt.compactInFlight) return false;
-    if (attempt.status !== "waiting" && attempt.status !== "sending") return false;
+    const stoppedUncompactedAuto = attempt.mode === "automatic" && attempt.status === "stopped" && !attempt.cancelled;
+    if (attempt.status !== "waiting" && attempt.status !== "sending" && !stoppedUncompactedAuto) return false;
     const session = input.sessionName;
     const record = this.records.get(session)?.record;
     const transcriptPath = input.transcriptPath ?? this.transcriptPaths.get(session) ?? record?.compactTranscriptPath ?? null;
@@ -2131,6 +2142,12 @@ export class ClaudeCompactionEnforcer {
         : `${this.spec.runtimeLabel} compacted natively before managed preparation completed and no readable durable recap was found (${inspection.detail ?? "missing"}).`,
     };
     this.earlyNativeCompaction.set(session, info);
+    if (stoppedUncompactedAuto) {
+      attempt.controller = new AbortController();
+      delete attempt.reason;
+      delete attempt.stoppedAt;
+      this.lastEnded.delete(session);
+    }
     attempt.status = "compact-sent";
     this.awaitingCompactSignal.delete(session);
     this.lateCompactSignal.delete(session);
@@ -2831,7 +2848,11 @@ export class ClaudeCompactionEnforcer {
           usedPercentage: input.usedPercentage ?? null, sampledAt: input.sampledAt ?? null, thresholdPercent: policy.thresholdPercent,
           preCompactInstruction: policy.preCompactInstruction, preparation: attempt, constructedAt: this.now(),
         });
-      const send = () => this.sessionTransport.send(input.sessionName, prepPrompt, { openrigNotice: true, allowDraftWhileIdle: true, ...idleGate, beforeWrite: () => {
+      const send = () => this.sessionTransport.send(input.sessionName, prepPrompt, {
+        openrigNotice: true,
+        ...(this.spec.requireEmptyComposerForCompact ? { preserveInput: true } : { allowDraftWhileIdle: true }),
+        ...idleGate,
+        beforeWrite: () => {
         this.reconcilePreparations();
         if (this.pendingPreCompactPrep.get(input.sessionName) !== attempt || attempt.controller.signal.aborted || attempt.status === "stopped")
           throw new DeliveryGuardError("preparation_stopped", "This compaction attempt ended before preparation input.");
@@ -2870,7 +2891,10 @@ export class ClaudeCompactionEnforcer {
     if (notSent) {
       attempt.status = "sending";
       const idleDeferred = this.spec.requireIdleForPreparation === true && attempt.mode === "automatic"
-        && (prep?.reason === "wait_for_idle_timeout" || prep?.reason === "target_needs_input");
+        && (prep?.reason === "wait_for_idle_timeout"
+          || prep?.reason === "target_needs_input"
+          || (this.spec.requireEmptyComposerForCompact === true
+            && (prep?.outcome === "retained" || prep?.reason === "override_input_present" || prep?.reason === "override_input_unknown")));
       if (idleDeferred) {
         attempt.sends = Math.max(0, attempt.sends - 1);
         this.persist(input.sessionName, attempt.attemptId, { sends: attempt.sends });
