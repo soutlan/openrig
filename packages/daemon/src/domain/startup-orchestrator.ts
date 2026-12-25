@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { ActivityGrantStore } from "./activity-grants.js";
 import { CLAUDE_ACTIVITY_HOOKS_RESOURCE_TYPE } from "./claude-activity-hooks.js";
 import { codexGuidanceWarning, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
+import { publishAntigravityLaunchProcess } from "./antigravity-seat-lifecycle.js";
 import { applyStartupTextOverrides } from "./seat-startup-text.js";
 import { nonInterruptiveNotice } from "../adapters/non-interruptive.js";
 import { planModelAliasNotice } from "../adapters/yolo-mode.js";
@@ -978,6 +979,9 @@ export class StartupOrchestrator {
               await this.recordClaudeResumeLaunch(input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession, launchResumeToken.trim(), launchResult.launchedProcess);
             } else if (input.adapter.runtime === "claude-code") {
               await this.recordClaudeFreshLaunch(input.nodeId, input.sessionId, input.binding.tmuxPane ?? input.binding.tmuxSession);
+            } else if (input.adapter.runtime === "antigravity") {
+              await publishAntigravityLaunchProcess({ sessionRegistry: this.sessionRegistry, nodeId: input.nodeId, sessionId: input.sessionId,
+                target: input.binding.tmuxPane ?? input.binding.tmuxSession, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
             }
             if (input.adapter.runtime === "claude-code") {
               freshClaudeToken = launchResumeToken?.trim() ? undefined : launchResult.resumeToken?.trim() || undefined;

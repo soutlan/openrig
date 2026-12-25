@@ -1,3 +1,4 @@
+import { publishAntigravityLaunchProcess } from "./antigravity-seat-lifecycle.js";
 import { captureClaudeContinuation, type ClaudeContinuationLaunch } from "./claude-continuation-launch.js";
 import { codexGuidanceWarning, recordCodexGuidanceWrite, type CodexGuidanceObservation } from "./codex-guidance-budget.js";
 import type { HarnessNotStartedReport } from "./harness-not-started-notice.js";
@@ -2954,6 +2955,9 @@ export class RestoreOrchestrator {
                 ...(this.listProcesses ? { listProcesses: this.listProcesses } : {}), token: resumeToken });
               if (launched) this.sessionRegistry.recordResumeLaunchProcess(launchedSessionId, resumeToken, launched);
             } catch { /* best-effort: without it a rotation stays unproved, as before */ }
+          } else if (launchedSessionId && resumeType === "antigravity_id") {
+            await publishAntigravityLaunchProcess({ sessionRegistry: this.sessionRegistry, nodeId: node.id, sessionId: launchedSessionId,
+              target: sessionName, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
           }
         } else if (resumeOutcome.kind === "attention_required") {
           // L3 Decision 2: Claude resume-selection prompt -> attention_required.

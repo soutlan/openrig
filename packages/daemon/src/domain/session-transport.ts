@@ -24,6 +24,7 @@ import {
   inspectAntigravityComposerInput,
   verifyAntigravityForegroundProcess,
 } from "../adapters/antigravity-pane-classifier.js";
+import { antigravityOverrideCheck, antigravityPaneVeto } from "./antigravity-delivery.js";
 import {
   composerContainsOwnedText,
   composerNumberedChoicePattern,
@@ -2429,7 +2430,7 @@ export interface ExistingInput {
   cleared: false;
 }
 
-type OverrideInputAudit = { classification: ExistingInput["classification"]; visibleRows: number; suggestionRows: number; choice: "inspect" | "type_without_checking"; outcome: "stopped" | "proceed"; clearAttempted: false };
+export type OverrideInputAudit = { classification: ExistingInput["classification"]; visibleRows: number; suggestionRows: number; choice: "inspect" | "type_without_checking"; outcome: "stopped" | "proceed"; clearAttempted: false };
 
 export interface SendResult {
   runnerReceipt?: import("./outbox-handler.js").RunnerReceipt;
@@ -4535,7 +4536,17 @@ export class SessionTransport {
         const target = this.tmuxAdapter.deliveryGuard?.maybeTarget(sessionName);
         // Native menus retain their audited key-driving path. Otherwise inspect under the same lease,
         // after buffer preparation, immediately before the adapter's final identity check and paste.
-        if (target && !arrowKey && readiness.state !== "needs_input") {
+        const antigravity = runtime === "antigravity";
+        if (antigravity && !target && readiness.reason === "prompt_draft" && opts.typeWithoutChecking !== true) {
+          return { ok: false, sessionName, sent: false, inputPhase: "not_reached", reason: "override_input_present", activity: readiness,
+            error: `Refused: '${sessionName}' holds unsent input in its composer. Nothing was typed. Inspect it, deliberately clear it, then retry.` };
+        }
+        if (target && antigravity) {
+          overrideBeforePaste = antigravityOverrideCheck({ readiness, target, unchecked: opts.typeWithoutChecking === true,
+            capture: () => this.readWithinDeadline("session_transport.override_input", () => this.tmuxAdapter.captureComposerSnapshot(target.pane ?? sessionName)),
+            audit: (seen) => this.recordPromptOverride({ ...auditInput, ...(seen ? { input: seen } : {}) }),
+            report: (existing) => { existingInput = existing; }, advise: (message) => { sendAdvisory = [sendAdvisory, message].filter(Boolean).join(" "); } });
+        } else if (target && !arrowKey && readiness.state !== "needs_input") {
           overrideBeforePaste = async () => {
             const unchecked = opts.typeWithoutChecking === true;
             const snapshot = unchecked ? null : await this.readWithinDeadline("session_transport.override_input",
@@ -4546,16 +4557,13 @@ export class SessionTransport {
             existingInput = { target, classification, rows: input?.rows ?? [], suggestionRows: input?.suggestionRows ?? [],
               cursor: input?.cursor ?? null, fullContentsVisible: !!input && input.state !== "unknown" && !input.collapsedPaste,
               ...(input?.unknownReason ? { reason: input.unknownReason } : {}), cleared: false };
-            // Only seen typed or pasted text stops the override (plus unreadable composer on Antigravity,
-            // where steer / override fails closed so it never types over an unread draft or prompt card).
-            const stoppedUnknown = runtime === "antigravity" && classification === "unreadable";
-            const stopped = classification === "typed_or_pasted" || stoppedUnknown;
+            // Only seen typed or pasted text stops the override. An input that can't be read is not
+            // evidence of text, so the override delivers and says it couldn't read the input.
+            const stopped = classification === "typed_or_pasted";
             const audit = this.recordPromptOverride({ ...auditInput, input: { classification, visibleRows: existingInput.rows.length,
               suggestionRows: existingInput.suggestionRows.length, choice: unchecked ? "type_without_checking" : "inspect",
               outcome: stopped ? "stopped" : "proceed", clearAttempted: false } });
             if (!audit.ok) sendAdvisory = `prompt-override: audit unavailable (${audit.reason}).`;
-            if (stoppedUnknown) throw new DeliveryGuardError("override_input_unknown",
-              "Antigravity composer input could not be verified empty (unreadable screen or active prompt card). Nothing was typed. Inspect the pane before retrying.");
             if (stopped) throw new DeliveryGuardError("override_input_present",
               "Existing typed or pasted input (author unknown). Nothing was typed. Inspect the shown input, deliberately clear the prompt with native/tmux controls, then retry. Manual clearing is outside OpenRig's lease and observation checks and is not recorded.");
             if (classification === "unreadable") sendAdvisory = [sendAdvisory, "Input could not be read and was not cleared; this send may join or submit existing text."].filter(Boolean).join(" ");
@@ -4783,7 +4791,7 @@ export class SessionTransport {
     if (!textResult.ok && textResult.code === "recipient_binding_changed") return observe({ ...changedRecipient(), ...(waitMode ? waitEvidence : {}) });
     if (!textResult.ok) {
       // A draft refusal is the guard holding the write before any input; it is not an attempted write.
-      const policyRefusal = typeof textResult.code === "string" && (enterWithheld(textResult.code) || textResult.code.startsWith("override_input_")
+      const policyRefusal = typeof textResult.code === "string" && (enterWithheld(textResult.code) || textResult.code.startsWith("override_input_") || textResult.code === "prompt_override_audit_unavailable"
         || textResult.code === HELD_RETRY_NOT_ADMITTED);
       if (opts?.deliverNowOrNotAtAll && !policyRefusal && textResult.inputIssued !== false) this.invalidateStaleOwnLeftover(sessionMeta.nodeId);
       const noInput = policyRefusal || textResult.inputIssued === false;
@@ -5535,6 +5543,12 @@ export class SessionTransport {
           if (paneVeto.state === "needs_input" && (paneVeto.reason === "selection_prompt" || paneVeto.reason === "hook_trust_gate"
             || (paneVeto.reason === "permission_prompt" && isCodexCommandApprovalEvidence(paneVeto.evidence)))) return paneVeto;
         }
+        if (input.runtime === "antigravity") {
+          const veto = antigravityPaneVeto(input.runtime, hookActivity, await probeSessionActivity({ composerSnapshot, sessionName: input.sessionName, runtime: input.runtime,
+            attachmentType: input.attachmentType as "tmux" | "external_cli" | null | undefined, tmuxAdapter: this.tmuxAdapter, now,
+            captureObserver: privateInput ? undefined : this.captureObserver, binding }));
+          if (veto) return veto;
+        }
         // A community harness's own hook script needn't post every dialog it shows (`activity_hooks` can leave out
         // Notification), so after any fresh hook short of a permission request its pane gets the read the hookless
         // path below gives it: a picker or permission prompt on screen refuses, and a draft stays the delivery guard's.
@@ -5580,7 +5594,7 @@ export class SessionTransport {
           captureObserver: privateInput ? undefined : this.captureObserver,
           binding,
         });
-        if (paneVeto.state === "needs_input") {
+        if (paneVeto.state === "needs_input" || antigravityPaneVeto(input.runtime, hookActivity, paneVeto)) {
           return paneVeto;
         }
         return hookActivity;

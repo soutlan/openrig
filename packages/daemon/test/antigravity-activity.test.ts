@@ -15,6 +15,7 @@ import {
   normalizeAntigravityHookInput,
   readAntigravitySelfReportEvidence,
   shouldSupersedeAntigravityPermissionPrompt,
+  type AntigravityHookEdge,
 } from "../src/domain/antigravity-activity.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -24,7 +25,7 @@ import {
   SeatActivityService,
 } from "../src/domain/seat-activity-service.js";
 import { classifyPaneRuntimeMatch } from "../src/domain/seat-identity-reconciler.js";
-import { activityRoutes, evidenceFromHookActivity } from "../src/routes/activity.js";
+import { activityRoutes, evidenceFromHookActivity, publishRecordedHook } from "../src/routes/activity.js";
 import { ANTIGRAVITY_STATUSLINE_SOURCE } from "../src/adapters/antigravity-launch.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
@@ -76,6 +77,14 @@ describe("Antigravity 3-rung activity, hook normalization, and statusLine reconc
     sessionId = session.id;
     registry.updateBinding(nodeId, { tmuxSession: "lead@demo", tmuxWindow: "0", tmuxPane: "%1" });
   });
+
+  /** The production path for a reconciled edge: recorded by the store, then fed to the oracle as an ingested hook is. */
+  const publishTo = (oracle: () => SeatActivityService) => (edge: AntigravityHookEdge) => {
+    const recorded = store.recordHookEvent(edge);
+    if (recorded.ok) {
+      publishRecordedHook(oracle(), { seatNodeId: nodeId, sessionName: "lead@demo", runtime: "antigravity", activity: recorded.activity });
+    }
+  };
 
   afterEach(() => {
     db.close();
@@ -347,7 +356,7 @@ describe("Antigravity 3-rung activity, hook normalization, and statusLine reconc
       const ev = readAntigravitySelfReportEvidence({
         sessionName: "lead@demo",
         seatNodeId: nodeId,
-        pid: 4242,
+        process: { pid: 4242, startedAt: new Date(nowMs - 60_000).toISOString() },
         isAlive: () => true,
         currentGeneration: "gen-1",
         now: () => new Date(nowMs),
@@ -372,7 +381,7 @@ describe("Antigravity 3-rung activity, hook normalization, and statusLine reconc
       readAntigravitySelfReportEvidence({
         sessionName: "lead@demo",
         seatNodeId: nodeId,
-        pid: 99999,
+        process: { pid: 99999, startedAt: new Date(nowMs - 60_000).toISOString() },
         isAlive: () => false,
         currentGeneration: "gen-1",
         now: () => new Date(nowMs),
@@ -395,7 +404,7 @@ describe("Antigravity 3-rung activity, hook normalization, and statusLine reconc
       readAntigravitySelfReportEvidence({
         sessionName: "lead@demo",
         seatNodeId: nodeId,
-        pid: 4242,
+        process: { pid: 4242, startedAt: new Date(nowMs - 60_000).toISOString() },
         isAlive: () => true,
         currentGeneration: "gen-1",
         now: () => new Date(nowMs),
@@ -425,7 +434,7 @@ describe("Antigravity 3-rung activity, hook normalization, and statusLine reconc
       sampled_at: new Date(nowMs).toISOString(),
     };
 
-    const oracle = new SeatActivityService({
+    const oracle: SeatActivityService = new SeatActivityService({
       tmux: {
         readPaneLastActivity: vi.fn(async () => Math.floor((nowMs - 10_000) / 1000)),
       },
@@ -435,10 +444,11 @@ describe("Antigravity 3-rung activity, hook normalization, and statusLine reconc
         readAntigravitySelfReportEvidence({
           sessionName,
           seatNodeId,
-          pid: 4242,
+          process: { pid: 4242, startedAt: new Date(nowMs - 60_000).toISOString() },
           isAlive: () => true,
           currentGeneration: "gen-1",
           activityStore: store,
+          publishHookEdge: publishTo(() => oracle),
           now: () => new Date(nowMs),
           readSidecar: () => ({ ok: true, data: sidecarData }),
         }),

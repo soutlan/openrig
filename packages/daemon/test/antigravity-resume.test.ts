@@ -392,8 +392,8 @@ describe("Antigravity fail-closed resume pre-checks", () => {
       collectorScriptPath: "/opt/collector.cjs",
       contextSidecarPath: () => sidecarPath,
       listProcesses: async () => [
-        { pid: 5000, ppid: 1, command: "zsh", executableName: "zsh", startedAt: "2026-12-25T10:09:00.000Z" },
-        { pid: 5001, ppid: 5000, command: `agy --no-server --conversation ${CONV_ID}`, executableName: "agy", startedAt },
+        { pid: 5000, ppid: 1, pgid: 5000, tpgid: 5001, command: "zsh", executableName: "zsh", startedAt: "2026-12-25T10:09:00.000Z" },
+        { pid: 5001, ppid: 5000, pgid: 5001, tpgid: 5001, command: `agy --no-server --conversation ${CONV_ID}`, executableName: "agy", startedAt },
       ],
       pollMs: 5,
       maxWaitMs: 500,

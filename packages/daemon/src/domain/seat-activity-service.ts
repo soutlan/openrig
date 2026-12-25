@@ -21,6 +21,7 @@ import { SettingsStore } from "./user-settings/settings-store.js";
 import { SeatIdentityStore } from "./seat-identity-store.js";
 import {
   ANTIGRAVITY_STRUCTURAL_PROMPT_SOURCE,
+  antigravityHookSupersedesSelfReport,
   antigravityStructuralPromptObservation,
   shouldSupersedeAntigravityPermissionPrompt,
 } from "./antigravity-activity.js";
@@ -120,6 +121,8 @@ export interface SeatActivityServiceDeps {
   permissionPromptChanged?: (sessionName: string, confirmed: boolean, runtime: string, verified: boolean) => void;
   /** Claude pid.json, consulted for seats declaring self-report. */
   selfReportReader?: (sessionName: string, seatNodeId: string) => ActivityEvidence | null;
+  /** Awaited once per sweep before `selfReportReader`, for a runtime whose report needs a fresh process observation. */
+  prepareSelfReport?: (sessionName: string, seatNodeId: string) => Promise<void>;
   /** Existing bounded pane observations; only a fresh Codex working frame contributes activity. */
   structuralActivity?: Pick<SeatStructuralActivityService, "getStructuralActivity">;
   /** A runner seat's last recorded hook, restored when its inventory is declared with no hook evidence yet (after a
@@ -153,6 +156,8 @@ export class SeatActivityService {
 
   private readonly selfReportReader: ((sessionName: string, seatNodeId: string) => ActivityEvidence | null) | null;
 
+  private readonly prepareSelfReport: SeatActivityServiceDeps["prepareSelfReport"];
+
   private readonly restoreHookEvidence: SeatActivityServiceDeps["restoreHookEvidence"] | null;
 
   private readonly restoreUsageLimitEvidence: SeatActivityServiceDeps["restoreUsageLimitEvidence"] | null;
@@ -166,6 +171,7 @@ export class SeatActivityService {
     this.eventBus = deps.eventBus ?? null;
     this.now = deps.now ?? (() => new Date());
     this.selfReportReader = deps.selfReportReader ?? null;
+    this.prepareSelfReport = deps.prepareSelfReport;
     this.restoreHookEvidence = deps.restoreHookEvidence ?? null;
     this.restoreUsageLimitEvidence = deps.restoreUsageLimitEvidence ?? null;
   }
@@ -203,6 +209,8 @@ export class SeatActivityService {
       }
     }
     await this.pollPermissionPrompt(paneId);
+    const reportingSeat = this.sessionToSeat.get(paneId);
+    if (reportingSeat) await this.prepareSelfReport?.(paneId, reportingSeat).catch(() => {});
     if (lastActivityEpochSeconds === null) {
       const seatNodeId = this.sessionToSeat.get(paneId);
       const seat = seatNodeId ? this.ladder.get(seatNodeId) : undefined;
@@ -974,6 +982,8 @@ export class SeatActivityService {
       if (trust !== "authoritative" && trust !== "positive-only") continue;
       const evd = this.latestByRung(seat, rung, "activity");
       if (!evd || evd.activity === undefined) continue;
+      if (rung === "self-report" && this.rungTrust(seat, "lifecycle-hooks") === "authoritative"
+        && antigravityHookSupersedesSelfReport(seat.inventory?.runtime, this.latestByRung(seat, "lifecycle-hooks", "activity"), evd)) continue;
       if (rung === "window-sampling" && nowMs - Date.parse(evd.observedAt) > this.samplingAuthorityWindowMs) continue;
       // A working frame only overrides the quiet window while its proof is fresh, even if polling stops.
       if (rung === "window-sampling" && evd.sourceId === "codex:working-frame-fallback"

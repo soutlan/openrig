@@ -365,6 +365,73 @@ export function mapAntigravityPermissionPolicy(input: {
   return { effectiveMode: "accept-edits", launchPosture: "floor" };
 }
 
+/** The member's permission policy, else the rig's, with its launch posture. `strict` rethrows an unreadable record. */
+function readAntigravityPolicy(
+  db: Pick<Database.Database, "prepare">,
+  nodeId: string,
+  strict = false,
+): { ref: string | null; posture: string | null } {
+  let row: { member_policy?: string | null; node_posture?: string | null; rig_policy?: string | null; rig_posture?: string | null } | undefined;
+  try {
+    row = db.prepare(`
+      SELECT n.permission_policy AS member_policy,
+             n.policy_launch_posture AS node_posture,
+             r.permission_policy AS rig_policy,
+             r.rig_policy_launch_posture AS rig_posture
+      FROM nodes n
+      LEFT JOIN rigs r ON r.id = n.rig_id
+      WHERE n.id = ?
+    `).get(nodeId) as typeof row;
+  } catch (error) {
+    if (strict) throw error;
+    // Minimal test schemas may omit optional columns.
+  }
+  const memberPolicy = row?.member_policy ?? null;
+  const rigPolicy = row?.rig_policy ?? null;
+  const nodePosture = row?.node_posture ?? null;
+  const posture = memberPolicy !== null
+    ? (nodePosture ?? builtinLaunchPosture(memberPolicy))
+    : (row?.rig_posture ?? (rigPolicy !== null ? builtinLaunchPosture(rigPolicy) : (nodePosture && nodePosture !== "floor" ? nodePosture : null)));
+  return { ref: memberPolicy ?? rigPolicy, posture };
+}
+
+export interface AntigravitySwitchPermission {
+  /** The seat's own mode this launch uses, or "inherit" when the member's or rig's policy decides. */
+  mode: AntigravityPermissionMode | "inherit";
+  source: "explicit" | "kept" | "member_or_rig_policy";
+  launchPosture: "floor" | "full_bypass" | "auto";
+  /** Always concrete, so no launch step falls back to a stored mode this resolution overrode. */
+  permissionMode: string;
+  antigravityPermissions?: AntigravityPermissionRules;
+  antigravityMcp?: AntigravityMcp;
+}
+
+/**
+ * The complete policy a runtime switch to Antigravity launches with, resolved before anything is staged and while the
+ * node still runs another runtime: an explicit mode, else the seat's stored one unless "inherit" was asked for, else
+ * the member's or rig's policy. Throws when the stored record or the policy can't be read.
+ */
+export function resolveAntigravitySwitchPermission(
+  db: Pick<Database.Database, "prepare">,
+  node: { id: string } & AntigravitySeatKey,
+  requested: AntigravityPermissionMode | "inherit" | null,
+  openrigHome: string = getOpenRigHome(),
+): AntigravitySwitchPermission {
+  const record = readAntigravitySeatPermissions(antigravityPermissionsFilePath(node, openrigHome));
+  const stored = requested === null ? record?.mode ?? null : null;
+  const mode = requested !== null && requested !== "inherit" ? requested : stored;
+  const policy = mode === null ? readAntigravityPolicy(db, node.id, true) : { ref: null, posture: null };
+  const mapped = mapAntigravityPermissionPolicy({ explicitMode: mode, policyRef: policy.ref, posture: policy.posture });
+  return {
+    mode: mode ?? "inherit",
+    source: stored ? "kept" : mode ? "explicit" : "member_or_rig_policy",
+    launchPosture: mapped.launchPosture,
+    permissionMode: mapped.permissionMode ?? (mapped.launchPosture === "full_bypass" ? "bypass" : "accept-edits"),
+    ...(record?.rules ? { antigravityPermissions: record.rules } : {}),
+    ...(record?.mcp ? { antigravityMcp: record.mcp } : {}),
+  };
+}
+
 /**
  * Derive Antigravity launch overrides (mode/posture/rules/mcp) from per-seat
  * `permissions.json` + DB `permission_policy`, called via a thin hook in
@@ -383,47 +450,10 @@ export function resolveAntigravityLaunchOverride(
   const stored = readAntigravitySeatPermissionsForNode(db, nodeId, openrigHome);
   const record = stored?.record ?? null;
 
-  let memberPolicy: string | null = null;
-  let nodePosture: string | null = null;
-  let rigPolicy: string | null = null;
-  let rigPosture: string | null = null;
-  try {
-    const row = db.prepare(`
-      SELECT n.permission_policy AS member_policy,
-             n.policy_launch_posture AS node_posture,
-             r.permission_policy AS rig_policy,
-             r.rig_policy_launch_posture AS rig_posture
-      FROM nodes n
-      LEFT JOIN rigs r ON r.id = n.rig_id
-      WHERE n.id = ?
-    `).get(nodeId) as {
-      member_policy?: string | null;
-      node_posture?: string | null;
-      rig_policy?: string | null;
-      rig_posture?: string | null;
-    } | undefined;
-    if (row) {
-      memberPolicy = row.member_policy ?? null;
-      nodePosture = row.node_posture ?? null;
-      rigPolicy = row.rig_policy ?? null;
-      rigPosture = row.rig_posture ?? null;
-    }
-  } catch {
-    // Minimal test schemas may omit optional columns.
-  }
+  const policy = readAntigravityPolicy(db, nodeId);
+  const mapped = mapAntigravityPermissionPolicy({ explicitMode: record?.mode ?? null, policyRef: policy.ref, posture: policy.posture });
 
-  const effectiveRef = memberPolicy ?? rigPolicy;
-  const effectivePosture = memberPolicy !== null
-    ? (nodePosture ?? builtinLaunchPosture(memberPolicy))
-    : (rigPosture ?? (rigPolicy !== null ? builtinLaunchPosture(rigPolicy) : (nodePosture && nodePosture !== "floor" ? nodePosture : null)));
-
-  const mapped = mapAntigravityPermissionPolicy({
-    explicitMode: record?.mode ?? null,
-    policyRef: effectiveRef,
-    posture: effectivePosture,
-  });
-
-  const hasExplicitOrPolicy = Boolean(record?.mode || effectiveRef || effectivePosture);
+  const hasExplicitOrPolicy = Boolean(record?.mode || policy.ref || policy.posture);
   return {
     ...(hasExplicitOrPolicy ? { launchPosture: mapped.launchPosture } : {}),
     ...(mapped.permissionMode ? { permissionMode: mapped.permissionMode } : {}),
@@ -575,6 +605,8 @@ export interface ApplyAntigravitySetPermissionsInput<
   actor: string;
   reason: string;
   openrigHome?: string;
+  /** A caller whose own transaction this joins: it notifies after its commit, and undoes the file if that fails. */
+  within?: { deferNotify: (event: PersistedEvent) => void; onReplaced: (undo: () => void) => void };
 }
 
 /**
@@ -697,6 +729,19 @@ export function applyAntigravitySetPermissions<TSeat extends ApplyAntigravitySet
             effect: "future_launches_only",
           };
 
+      const undo = () => {
+        try {
+          if (previousRaw !== null) {
+            const restoreTmp = `${filePath}.restore.${process.pid}.${randomUUID()}.tmp`;
+            fs.writeFileSync(restoreTmp, previousRaw, { flag: "wx" });
+            fs.renameSync(restoreTmp, filePath);
+          } else {
+            fs.unlinkSync(filePath);
+          }
+        } catch {
+          // best-effort rollback when SQLite commit fails after file swap
+        }
+      };
       let replaced = false;
       let committed = false;
       try {
@@ -709,26 +754,17 @@ export function applyAntigravitySetPermissions<TSeat extends ApplyAntigravitySet
           return ev;
         })();
         committed = true;
+        input.within?.onReplaced(undo);
       } catch (error) {
-        if (replaced && !committed) {
-          try {
-            if (previousRaw !== null) {
-              const restoreTmp = `${filePath}.restore.${process.pid}.${randomUUID()}.tmp`;
-              fs.writeFileSync(restoreTmp, previousRaw, { flag: "wx" });
-              fs.renameSync(restoreTmp, filePath);
-            } else {
-              fs.unlinkSync(filePath);
-            }
-          } catch {
-            // best-effort rollback when SQLite commit fails after file swap
-          }
-        }
+        if (replaced && !committed) undo();
         throw error;
       } finally {
         try { fs.unlinkSync(tmp); } catch { /* ignore ENOENT after rename */ }
       }
     }
-    if (persisted) {
+    if (persisted && input.within) {
+      input.within.deferNotify(persisted);
+    } else if (persisted) {
       try {
         input.eventBus.notifySubscribers(persisted);
       } catch {

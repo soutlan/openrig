@@ -39,6 +39,7 @@ import {
   PiUsageEntriesStore, hasPiUsageChargesTable, hasPiUsageEntriesTable, validPiProviderCharge, validPiUsageFact,
 } from "../domain/pi-usage-entries-store.js";
 import {
+  antigravityElicitationAfterClear,
   antigravityHookEvidenceOverride,
   handleAntigravitySessionIdentity,
   isAntigravityCrossRuntimeHook,
@@ -199,6 +200,14 @@ function nextHookSeq(key: string): number {
   const next = (hookEvidenceSeq.get(key) ?? 0) + 1;
   hookEvidenceSeq.set(key, next);
   return next;
+}
+
+/** Feed one hook the store has recorded to the oracle's lifecycle rung, in the order hooks are recorded. Every recorded
+ *  hook goes through here, one OpenRig reconciled for a lost relay included, so the store and the oracle can't disagree. */
+export function publishRecordedHook(oracle: Pick<import("../domain/seat-activity-service.js").SeatActivityService, "reportEvidence">,
+  hook: Omit<Parameters<typeof evidenceFromHookActivity>[0], "seq">): void {
+  const evidence = evidenceFromHookActivity({ ...hook, seq: nextHookSeq(`${hook.seatNodeId}:${hook.runtime ?? "unknown-runtime"}:hooks`) });
+  if (evidence) oracle.reportEvidence(evidence);
 }
 
 // A Claude identity report can wait on a process read before its write (the launched process, and on a fenced seat the
@@ -601,7 +610,8 @@ async function postHook(c: Context, installTokenAccepted: boolean): Promise<Resp
       return c.json({ ok: false, code: "session_not_found", error: `No session found for ${sessionName}` }, 404);
     }
     if (runtime === "antigravity" || resolved.runtime === "antigravity") {
-      return handleAntigravitySessionIdentity({ c, body, sessionId, sessionName, runtime, resolved, sessionRegistry, eventBus });
+      return handleAntigravitySessionIdentity({ c, body, sessionId, sessionName, runtime, resolved, sessionRegistry, eventBus,
+        listProcesses: c.get("listProcesses" as never) as NativeProcessLister | undefined });
     }
     // OMP session identity (hook or seat) is strict: the exact seat name, the
     // seat's own runtime, the current occupant generation, and a materialized
@@ -1215,16 +1225,19 @@ function recordHookActivity(c: Context, store: AgentActivityStore, body: Record<
         exit: result.activity.rawEvent === "Stop" && isRunnerExit(result.activity.rawSubtype, runtime, result.activity.communityRunner === true),
       });
     }
-    const evidence = evidenceFromHookActivity({
+    publishRecordedHook(oracle, {
       seatNodeId: emitted.nodeId,
       sessionName: emitted.sessionName,
       runtime,
       ...(beat ? { workingLivenessSeconds: workingLivenessSeconds(body.livenessSeconds) } : {}),
       activity: result.activity,
-      seq: nextHookSeq(`${emitted.nodeId}:${runtime ?? "unknown-runtime"}:hooks`),
       route: hookRelayRoute(body.relayRoute),
     });
-    if (evidence) oracle.reportEvidence(evidence);
+    if (runtime === "antigravity" && result.activity.rawEvent === "PermissionPromptCleared") {
+      const question = antigravityElicitationAfterClear(store, { nodeId: emitted.nodeId, sessionName: emitted.sessionName,
+        generation: result.activity.generation ?? null, occurredAt: result.activity.eventAt ?? result.activity.sampledAt });
+      if (question) recordHookActivity(c, store, { ...question });
+    }
   }
 
   return { activity: result.activity };

@@ -7,16 +7,8 @@ import { communityLaunchWrapperCompatibility, isLaunchWrapperRuntime, sameLaunch
 import { resolveLaunchWrapperArgv } from "./seat-launch-environment.js";
 import { loadCommunityHarnessPreset } from "./community-harness-presets.js";
 import { readClaudePermissionRules, validateClaudePermissionRules } from "./claude-permission-rules.js";
-import { applyAntigravitySetPermissions } from "./antigravity-permissions.js";
-import { observeAntigravityEffortReport } from "./antigravity-telemetry.js";
-import {
-  AntigravityInPlaceRestart,
-  type AntigravityRestartRefusal,
-  type AntigravityRestartReport,
-  type AntigravityRestartTarget,
-  type AntigravityRestartVerifyResult,
-  type InPlaceAntigravityLauncher,
-} from "../adapters/antigravity-restart-in-place.js";
+import { AntigravitySeatLifecycle, antigravityReadinessEvidence, reportAntigravitySeatEffort, setAntigravitySeatPermissions } from "./antigravity-seat-lifecycle.js";
+import type { AntigravityRestartRefusal, AntigravityRestartReport, AntigravityRestartVerifyResult } from "../adapters/antigravity-restart-in-place.js";
 import { claudeAutoModeAdvisories, readClaudeAutoMode, validateClaudeAutoMode } from "./claude-auto-mode.js";
 import { clearCodexMemberPermissions, codexRigReach, codexRigReachWarning, readCodexMemberPermissions, validateCodexMemberPermissions, type CodexProfileObserver } from "./codex-member-permissions.js";
 import { seatRigReachPaths } from "./seat-launch-environment.js";
@@ -1165,27 +1157,8 @@ export class SeatLifecycleService {
     } else if (runtime === "pi") {
       ({ emitted, observed } = await this.piEffort(seat.nodeId, session.session_name, saved));
     } else if (runtime === "antigravity") {
-      ({ emitted, observed } = await observeAntigravityEffortReport({
-        nodeId: seat.nodeId,
-        sessionName: session.session_name,
-        target,
-        saved,
-        tmux: this.tmuxAdapter,
-        listProcesses: this.listProcesses,
-        transcripts: this.transcripts ?? undefined,
-        currentGeneration: () => this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid,
-        isContinuedByAdoption: (n, g) => this.sessionRegistry.isOccupantContinuedByAdoption(n, g),
-        currentResumeToken: () => this.sessionResumeToken(session.id),
-        snapshotState: () => JSON.stringify([
-          this.latestSession(seat.nodeId)?.id,
-          this.latestSession(seat.nodeId)?.session_name,
-          this.latestSession(seat.nodeId)?.status,
-          this.sessionResumeToken(session.id),
-          this.sessionRegistry.getBindingForNode(seat.nodeId),
-          this.sessionRegistry.currentOccupantTenure(seat.nodeId)?.generationUuid,
-          this.sessionRegistry.currentOccupantGenerationForSession(session.session_name),
-        ]),
-      }));
+      ({ emitted, observed } = await reportAntigravitySeatEffort({ db: this.db, sessionRegistry: this.sessionRegistry, nodeId: seat.nodeId,
+        session, target, saved, tmux: this.tmuxAdapter, listProcesses: this.listProcesses, transcripts: this.transcripts ?? undefined }));
     } else {
       const originalBinding = JSON.stringify(binding);
       const originalToken = this.sessionResumeToken(session.id);
@@ -1362,13 +1335,8 @@ export class SeatLifecycleService {
     const runtime = resolved.entry.runtime ?? "unknown";
     const choices = [input.mode, input.rules, input.autoMode, input.codexPermissions, input.codexProfile, input.antigravityPermissions, input.antigravityMcp].filter(value => value !== undefined).length;
     if (choices !== 1) return { ok: false, code: "permission_selection_refused", message: "Choose exactly one of mode, rules, auto mode, codex permissions, codex profile, antigravity permissions or antigravity mcp." };
-    if (input.antigravityPermissions !== undefined || input.antigravityMcp !== undefined) {
-      if (runtime !== "antigravity") return { ok: false, code: "permission_selection_refused", message: "antigravity_permissions and antigravity_mcp are only supported for antigravity seats." };
-      return applyAntigravitySetPermissions({ db: this.db, eventBus: this.eventBus, seat, rules: input.antigravityPermissions, antigravityMcp: input.antigravityMcp, actor: input.actor.trim(), reason: input.reason.trim() });
-    }
-    if (runtime === "antigravity" && (input.rules !== undefined || input.mode !== undefined)) {
-      return applyAntigravitySetPermissions({ db: this.db, eventBus: this.eventBus, seat, mode: input.mode, rules: input.rules, actor: input.actor.trim(), reason: input.reason.trim() });
-    }
+    const antigravity = setAntigravitySeatPermissions({ db: this.db, eventBus: this.eventBus, seat, runtime }, input);
+    if (antigravity) return antigravity;
     if (input.autoMode !== undefined) return this.setClaudeAutoMode(seat, runtime, input.autoMode, input.actor.trim(), input.reason.trim());
     if (input.codexPermissions !== undefined) return this.setCodexPermissions(seat, runtime, input.codexPermissions, resolved.entry.cwd ?? undefined, input.actor.trim(), input.reason.trim());
     if (input.codexProfile !== undefined) return this.setCodexProfile(seat, runtime, input.codexProfile, resolved.entry.cwd ?? undefined,
@@ -1934,7 +1902,7 @@ export class SeatLifecycleService {
     const evidence = node.runtime === "claude-code"
       ? this.sessionRegistry.claudeReadinessOptions(session.id)
       : node.runtime === "antigravity"
-        ? (() => { const token = this.sessionResumeToken(session.id); return token ? { resumeToken: token } : undefined; })()
+        ? antigravityReadinessEvidence(this.sessionResumeToken(session.id))
         : undefined;
     const ready = evidence
       ? await adapter.checkReady(currentBinding, evidence)
@@ -2766,7 +2734,7 @@ export class SeatLifecycleService {
       return { ok: false, code: "not_claude", message: `${input.seatRef} isn't a Claude Code seat now (${runtime ?? "runtime unknown"}); a fleet run restarts Claude Code seats only, so nothing was restarted.` };
     }
     if (!input.codexOnly && runtime === "claude-code") return this.restartClaudeInPlace(resolved, input, gone);
-    if (!input.codexOnly && runtime === "antigravity") return this.restartAntigravityInPlace(resolved, input, gone);
+    if (!input.codexOnly && runtime === "antigravity") return this.antigravityLifecycle(resolved, input.seatRef, gone).restart(resolved.nodeId, input);
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     if (input.plan) {
@@ -2808,12 +2776,7 @@ export class SeatLifecycleService {
       const target = gone(await this.claudeInPlaceTarget(resolved, input.seatRef));
       return "code" in target ? target : claude.verify(target, input.fleetRun !== undefined ? { fleetRun: input.fleetRun } : {});
     }
-    if (this.seatRuntime(resolved) === "antigravity") {
-      const antigravity = this.antigravityRestarter();
-      if ("code" in antigravity) return antigravity;
-      const target = gone(await this.antigravityInPlaceTarget(resolved, input.seatRef));
-      return "code" in target ? target : antigravity.verify(target);
-    }
+    if (this.seatRuntime(resolved) === "antigravity") return this.antigravityLifecycle(resolved, input.seatRef, gone).verify();
     const prepared = this.inPlaceRestarter();
     if ("code" in prepared) return prepared;
     const target = gone(await this.inPlaceTarget(resolved, input.seatRef));
@@ -2864,85 +2827,11 @@ export class SeatLifecycleService {
     });
   }
 
-  private async restartAntigravityInPlace(
-    resolved: ResolvedSeat,
-    input: { seatRef: string; reason?: string; plan?: boolean; operator?: string | null; fingerprint?: string | null },
-    gone: <T>(r: T | SeatRefusal) => T | SeatRefusal,
-  ): Promise<RestartInPlaceResult> {
-    const prepared = this.antigravityRestarter();
-    if ("code" in prepared) return prepared;
-    if (input.plan) {
-      const target = gone(await this.antigravityInPlaceTarget(resolved, input.seatRef));
-      return "code" in target ? target : prepared.plan(target);
-    }
-    const seenStartedSeq = prepared.latestStartedSeq(resolved.nodeId);
-    const run = async (): Promise<RestartInPlaceResult> => {
-      const target = gone(await this.antigravityInPlaceTarget(resolved, input.seatRef));
-      if ("code" in target) return target;
-      return prepared.execute(target, {
-        reason: input.reason ?? "",
-        operator: input.operator ?? null,
-        seenStartedSeq,
-        fingerprint: input.fingerprint ?? null,
-      });
-    };
-    const guard = this.tmuxAdapter.deliveryGuard;
-    return guard && !guard.ownsLifecycle(resolved.nodeId) ? guard.lifecycle([resolved.nodeId], run) : run();
-  }
-
-  private antigravityRestarter(): AntigravityInPlaceRestart | SeatRefusal {
-    const adapter = this.runtimeAdapters["antigravity"] as (RuntimeAdapter & Partial<InPlaceAntigravityLauncher>) | undefined;
-    if (!adapter?.prepareRestart || !adapter.sendRestartCommand || !adapter.verifyRestartInPane || !adapter.readSidecar) {
-      return { ok: false, code: "runtime_adapter_missing", message: "The Antigravity runtime adapter with in-place restart is unavailable in this daemon." };
-    }
-    const activity = this.activityOracle?.getSeatState ? this.activityOracle as { getSeatState(nodeId: string): ArbitratedSeatState | null } : null;
-    return new AntigravityInPlaceRestart({
-      db: this.db,
-      sessionRegistry: this.sessionRegistry,
-      eventBus: this.eventBus,
-      tmux: this.tmuxAdapter,
-      antigravity: adapter as InPlaceAntigravityLauncher,
-      activity,
-      listProcesses: this.listProcesses,
-      ...(this.inPlaceRestartTiming ? { timing: this.inPlaceRestartTiming } : {}),
-      ...(this.inPlaceRestartDaemonStartedAt ? { daemonStartedAt: this.inPlaceRestartDaemonStartedAt } : {}),
-    });
-  }
-
-  private async antigravityInPlaceTarget(resolved: ResolvedSeat, seatRef: string): Promise<AntigravityRestartTarget | SeatRefusal> {
-    const shared = await this.inPlaceSeat(resolved, seatRef, "antigravity");
-    if ("code" in shared) return shared;
-    const { seat, node, session, binding } = shared;
-    let applied: NodeBinding;
-    try {
-      applied = new NativePermissionStore(this.db).apply({
-        ...binding,
-        cwd: node.cwd ?? ".",
-        ...(node.model ? { model: node.model } : {}),
-        ...(node.launchWrapper?.length ? { launchWrapper: node.launchWrapper } : {}),
-      }, "antigravity");
-    } catch (error) {
-      return { ok: false, code: "permission_selection_refused", message: `Permission selection: ${(error as Error).message}` };
-    }
-    const savedEffort = resolveSeatEffort(node);
-    let launchGeneration: string | undefined;
-    try { launchGeneration = this.sessionRegistry.currentOccupantTenure(node.id)?.generationUuid; } catch { /* ignore */ }
-    return {
-      seat,
-      sessionId: session.id,
-      sessionName: session.session_name,
-      saved: {
-        model: node.model ?? null,
-        effort: savedEffort.effective ?? null,
-        effortSource: savedEffort.source,
-        posture: applied.permissionMode ?? applied.launchPosture ?? null,
-      },
-      binding: {
-        ...applied,
-        ...(launchGeneration ? { launchGeneration } : {}),
-        ...(savedEffort.effective ? { effort: savedEffort.effective } : {}),
-      },
-    };
+  private antigravityLifecycle(resolved: ResolvedSeat, seatRef: string, gone: <T>(r: T | SeatRefusal) => T | SeatRefusal): AntigravitySeatLifecycle {
+    return new AntigravitySeatLifecycle({ db: this.db, sessionRegistry: this.sessionRegistry, eventBus: this.eventBus, tmux: this.tmuxAdapter,
+      adapter: this.runtimeAdapters["antigravity"], activityOracle: this.activityOracle, listProcesses: this.listProcesses,
+      timing: this.inPlaceRestartTiming, daemonStartedAt: this.inPlaceRestartDaemonStartedAt,
+      resolveSeat: async () => gone(await this.inPlaceSeat(resolved, seatRef, "antigravity")) });
   }
 
   private inPlaceRestarter(): CodexInPlaceRestart | SeatRefusal {

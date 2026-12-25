@@ -24,9 +24,10 @@ import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { getNodeDetailWithContext, getNodeInventoryWithContext } from "../src/domain/node-inventory.js";
 import { ANTIGRAVITY_STATUSLINE_SOURCE } from "../src/adapters/antigravity-launch.js";
-import { ANTIGRAVITY_CONTEXT_SOURCE, ANTIGRAVITY_MODEL_SOURCE } from "../src/domain/antigravity-telemetry.js";
+import { ANTIGRAVITY_CONTEXT_SOURCE, ANTIGRAVITY_MODEL_SOURCE, observeAntigravityEffortReport } from "../src/domain/antigravity-telemetry.js";
 import { modelObservation } from "../../cli/src/lib/model-observation.js";
 import { compactNodeProjection } from "../../cli/src/commands/ps.js";
+import { agyPane } from "./helpers/antigravity-seat.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 import type { ExecFn } from "../src/adapters/tmux.js";
 
@@ -248,8 +249,8 @@ describe("Antigravity runtime registry, dual-percentage telemetry, effort, model
     }), "utf8");
 
     const processes = [
-      { pid: 7000, ppid: 1, command: "-zsh", executableName: "zsh", startedAt: new Date(nowMs - 10_000).toISOString() },
-      { pid: 7001, ppid: 7000, command: "agy --no-server", executableName: "agy", startedAt: processStartedAt },
+      { pid: 7000, ppid: 1, pgid: 7000, tpgid: 7001, command: "-zsh", executableName: "zsh", startedAt: new Date(nowMs - 10_000).toISOString() },
+      { pid: 7001, ppid: 7000, pgid: 7001, tpgid: 7001, command: "agy --no-server", executableName: "agy", startedAt: processStartedAt },
     ];
     const census = new ProcessCensus({ list: async () => processes });
     const reader = new CurrentModelReader({
@@ -321,5 +322,22 @@ describe("Antigravity runtime registry, dual-percentage telemetry, effort, model
     const agyForeign = inventoryForeign.find((e) => e.logicalId === "core.lead")!;
     expect(agyForeign.effort).toBeNull();
     expect(agyForeign.cliVersion).toBeUndefined();
+  });
+
+  it("answers effort from the one sample whose ownership it verified, never a second read (P2-2)", async () => {
+    const startedAt = "2026-12-25T10:00:00.000Z";
+    const sample = (generation: string, effort: string) => ({ source: "antigravity_statusline", session_name: "lead@demo", occupant_generation: generation,
+      model: { id: "gemini-4-neon", effort }, sampled_at: "2026-12-25T10:00:05.000Z" });
+    // The file is replaced by another occupant's sample right after the verified read.
+    const readSidecar = vi.fn().mockReturnValueOnce({ ok: true, data: sample("gen-1", "high") }).mockReturnValue({ ok: true, data: sample("gen-2", "max") });
+    const report = (read: typeof readSidecar) => observeAntigravityEffortReport({
+      nodeId: "n1", sessionName: "lead@demo", target: "%1", saved: { effective: "high" } as never,
+      tmux: { getPanePid: async () => 1000 }, listProcesses: async () => agyPane(startedAt),
+      transcripts: { readSidecar: read }, currentGeneration: () => "gen-1", isContinuedByAdoption: () => false,
+      snapshotState: () => "same", currentResumeToken: () => null,
+    });
+    expect((await report(readSidecar)).observed).toMatchObject({ state: "observed", value: "high" });
+    expect(readSidecar).toHaveBeenCalledTimes(1);
+    expect((await report(readSidecar)).observed).toMatchObject({ state: "not_verified" });
   });
 });
