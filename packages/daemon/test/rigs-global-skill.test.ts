@@ -116,4 +116,23 @@ describe("the rigs skill installed globally", () => {
       expect(errSpy.mock.calls.flat().join("\n")).not.toContain("global rigs skill setup warning");
     } finally { db.close(); }
   });
+
+  it("rejects malformed prerelease or build-metadata versions rather than stripping them blindly (PR #6 P2)", async () => {
+    for (const malformed of ["0.8.4-", "0.8.4+bad suffix"]) {
+      const root = mkdtempSync(join(os.tmpdir(), "rigs-global-malformed-"));
+      roots.push(root);
+      vi.stubEnv("OPENRIG_HOME", root);
+      vi.stubEnv("OPENRIG_NO_KERNEL", "1");
+      vi.spyOn(os, "homedir").mockReturnValue(root);
+      vi.spyOn(daemonVersion, "getDaemonVersion").mockReturnValue(malformed);
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      const { db } = await createDaemon({ dbPath: ":memory:", tmuxExec: async () => "", cmuxFactory: async () => { throw new Error("inert fixture"); } });
+      try {
+        expect(existsSync(join(root, ".claude/skills/rigs/.openrig-vendor-version"))).toBe(false);
+        expect(errSpy.mock.calls.flat().join("\n")).toContain("global rigs skill setup warning");
+      } finally { db.close(); }
+      vi.restoreAllMocks();
+    }
+  });
 });

@@ -174,7 +174,10 @@ const AGY_PLACEHOLDER_PATTERNS: readonly RegExp[] = [
   /^@ to mention\b/i,
   /^\/ for commands\b/i,
   /^Type your message(?:\.\.\.|…)?$/i,
-  /^(?:Auto|Accept-edits|Plan|Default|Bypass|Yolo)(?:\s+mode)?:\s+.+\(shift\+tab to cycle\)$/i,
+  /^Auto mode: edits & safe commands auto-approved \(shift\+tab to cycle\)$/i,
+  /^Accept-edits mode: file edits auto-approved \(shift\+tab to cycle\)$/i,
+  /^Plan mode: research & plan only \(shift\+tab to cycle\)$/i,
+  /^Best-of-N mode: parallel arms, \/model to pick models \(shift\+tab to cycle\)$/i,
 ];
 
 const AGY_FOOTER_PATTERNS: readonly RegExp[] = [
@@ -301,21 +304,28 @@ function locateAntigravityComposer(
   if (closeRow > 0) {
     let openRow = -1;
     const indentOf = (line: string) => line.length - line.trimStart().length;
+    const closeLine = plainLines[closeRow]!;
+    const closeIndent = indentOf(closeLine);
+    const closeTrimmed = closeLine.trim();
     for (let i = closeRow - 1; i >= 0; i--) {
-      const trimmed = plainLines[i]!.trim();
+      const line = plainLines[i]!;
+      const trimmed = line.trim();
       if (!(boxed ? AGY_BOX_TOP_RE.test(trimmed) : AGY_RULE_RE.test(trimmed))) continue;
+      // Validate frame geometry before accepting any rule as the opening border so an indented,
+      // narrower, or annotated rule inside a multiline draft (even followed by a quoted `>`)
+      // can never close off the composer frame early.
+      const matchesGeometry = boxed
+        ? indentOf(line) === closeIndent && trimmed.length === closeTrimmed.length
+        : indentOf(line) <= closeIndent && !/\s/.test(trimmed) && trimmed.length === closeTrimmed.length;
+      if (!matchesGeometry) continue;
       openRow = i;
-      if (boxed || isComposerPromptLine(plainLines[i + 1]!)) break;
-      // Not the frame's top. A rule indented past the closing one, or of another width, is text inside a draft: the top
-      // is further up. Any other rule bounds something that isn't a composer.
-      const close = plainLines[closeRow]!;
-      if (indentOf(plainLines[i]!) <= indentOf(close) && (/\s/.test(trimmed) || trimmed.length === close.trim().length)) break;
+      break;
     }
     if (openRow >= 0 && openRow + 1 < closeRow) {
       const firstRow = openRow + 1;
       const firstLine = plainLines[firstRow]!;
       const match = AGY_PROMPT_GLYPH_RE.exec(firstLine.trimStart());
-      if (match && !AGY_NUMBERED_CHOICE_RE.test(firstLine.trim())) {
+      if (match && !AGY_NUMBERED_CHOICE_RE.test(firstLine.trim()) && (boxed || indentOf(firstLine) <= closeIndent)) {
         const leadingIndent = firstLine.length - firstLine.trimStart().length;
         const wallPrefix = match[1] ?? "";
         const glyph = match[2]!;
