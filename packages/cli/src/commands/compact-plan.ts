@@ -148,6 +148,48 @@ interface IncompleteRig {
   status: number | "invalid_inventory" | "request_failed";
 }
 
+interface AntigravityThresholdRoomEntry {
+  session: string | null;
+  rig: string;
+  logicalId: string;
+  /** Antigravity's native ceiling-relative compaction percentage (`compactionUsedPercentage`) when available,
+   *  else the full-window percentage. */
+  basis: "antigravity_compaction_figure" | "full_window" | "unknown";
+  basisPercentage: number | null;
+  fullWindowPercentage: number | null;
+  observedInputTokens: number | null;
+  contextWindowSize: number | null;
+  /** AGY's compaction ceiling, estimated dynamically from `totalInputTokens / (compactionUsedPercentage / 100)`
+   *  (e.g. 512K on 1M models). Never applies Claude's 33K buffer constant. */
+  estimatedCompactionCeilingTokens: number | null;
+  estimatedThresholdTokens: number | null;
+  /** Margin between the configured threshold and AGY's estimated compaction ceiling (`ceiling - thresholdTokens`). */
+  estimatedMarginTokens: number | null;
+  room: "may_be_too_small" | "estimated" | "unknown";
+  unknownReason: string | null;
+  sample: {
+    sessionId: string | null;
+    sampledAt: string | null;
+    freshness: "fresh" | "stale" | "unknown";
+    conversationBinding: "verified" | "mismatched" | "unverified";
+  };
+}
+
+interface AntigravityCompactPlanSection {
+  seatCount: number;
+  policy: {
+    automaticCompactionEnabled: boolean | null;
+    automaticCompactionThresholdPercent: number | null;
+    automaticCompactionUnavailableReason: string | null;
+    automaticCompactionThresholdSource: "env" | "file" | "default" | null;
+    thresholdRoomAssumptions: {
+      preparationAllowanceTokens: number;
+      minimumFigureForCeilingEstimate: number;
+    };
+  };
+  thresholdRoom: AntigravityThresholdRoomEntry[];
+}
+
 interface CompactPlanResult {
   incompleteRigs: IncompleteRig[];
   summary: {
@@ -186,6 +228,8 @@ interface CompactPlanResult {
   };
   /** One entry per Claude seat. */
   thresholdRoom: ThresholdRoomEntry[];
+  /** Independent Antigravity auto-compaction policy and dynamic ceiling estimates (never uses Claude's 33K buffer). */
+  antigravity: AntigravityCompactPlanSection;
   recommendedOrder: string[];
   candidates: CandidateEntry[];
   blocked: BlockedEntry[];
@@ -214,6 +258,8 @@ const CLAUDE_BUFFER_TOKENS = 33_000;
 const PREPARATION_ALLOWANCE_TOKENS = 40_000;
 /** Claude's figure is a whole percent, so a window estimated from a smaller one is too coarse to use. */
 const MIN_FIGURE_FOR_WINDOW_ESTIMATE = 10;
+/** Antigravity emits floating-point `used_percentage`, so ceiling estimates stay accurate down to 1%. */
+const MIN_ANTIGRAVITY_FIGURE_FOR_CEILING_ESTIMATE = 1;
 
 function defaultThresholds(): CompactPlanThresholds {
   return {
@@ -265,6 +311,10 @@ function isClaude(node: NodeEntry): boolean {
   return node.runtime === "claude-code";
 }
 
+function isAntigravity(node: NodeEntry): boolean {
+  return node.runtime === "antigravity";
+}
+
 function isSeatRunningReady(node: NodeEntry): boolean {
   return node.sessionStatus === "running" && node.startupStatus === "ready";
 }
@@ -312,7 +362,11 @@ function analyzeNode(node: NodeEntry, thresholds: CompactPlanThresholds): Candid
     return {
       ...base,
       status: "skipped",
-      reason: node.runtime === "codex" ? "codex_not_managed_by_claude_compact_in_place" : "non_claude_runtime",
+      reason: node.runtime === "codex"
+        ? "codex_not_managed_by_claude_compact_in_place"
+        : node.runtime === "antigravity"
+          ? "antigravity_planned_separately"
+          : "non_claude_runtime",
     };
   }
 
@@ -437,11 +491,63 @@ function thresholdRoom(node: NodeEntry, thresholdPercent: number | null): Thresh
   };
 }
 
+/** Estimate AGY's compaction ceiling dynamically from `totalInputTokens / (compactionUsedPercentage / 100)`
+ *  and the room left below that ceiling by `policies.antigravity_compaction.threshold_percent`. Never applies
+ *  Claude's 33K buffer constant. */
+function antigravityThresholdRoom(node: NodeEntry, thresholdPercent: number | null): AntigravityThresholdRoomEntry {
+  const usage = node.contextUsage;
+  const known = usage?.availability === "known";
+  const compaction = known ? usage?.compactionUsedPercentage ?? null : null;
+  const full = known ? usage?.usedPercentage ?? null : null;
+  const input = known ? usage?.totalInputTokens ?? null : null;
+  const freshness = sampleFreshness(usage);
+  const recorded = node.resumeType === "antigravity_id" ? node.resumeToken?.trim() || null : null;
+  const sampled = usage?.sessionId?.trim() || null;
+  const conversationBinding = !recorded || !sampled ? "unverified" : recorded === sampled ? "verified" : "mismatched";
+  const entry: AntigravityThresholdRoomEntry = {
+    session: node.canonicalSessionName,
+    rig: node.rigName,
+    logicalId: node.logicalId,
+    basis: compaction != null ? "antigravity_compaction_figure" : full != null ? "full_window" : "unknown",
+    basisPercentage: compaction ?? full,
+    fullWindowPercentage: full,
+    observedInputTokens: input,
+    contextWindowSize: usage?.contextWindowSize ?? null,
+    estimatedCompactionCeilingTokens: null,
+    estimatedThresholdTokens: null,
+    estimatedMarginTokens: null,
+    room: "unknown",
+    unknownReason: null,
+    sample: { sessionId: usage?.sessionId ?? null, sampledAt: usage?.sampledAt ?? null, freshness, conversationBinding },
+  };
+  const unknown = (reason: string): AntigravityThresholdRoomEntry => ({ ...entry, unknownReason: reason });
+  if (thresholdPercent == null) return unknown("the Antigravity automatic compaction threshold couldn't be read");
+  if (!known) return unknown("there's no usable context sample");
+  if (conversationBinding === "mismatched") return unknown("the sample is from another conversation than the seat's recorded one");
+  if (compaction == null) return unknown("the sample has no Antigravity compaction percentage, so its compaction ceiling is unknown");
+  if (compaction < MIN_ANTIGRAVITY_FIGURE_FOR_CEILING_ESTIMATE) {
+    return unknown(`Antigravity's compaction figure is ${compaction}%, too small to estimate its compaction ceiling from`);
+  }
+  if (input == null || input <= 0) return unknown("the sample has no input token count");
+  if (freshness !== "fresh") return unknown(`the sample is ${freshness}`);
+  const ceiling = Math.round(input / (compaction / 100));
+  const thresholdTokens = Math.round(ceiling * thresholdPercent / 100);
+  const margin = ceiling - thresholdTokens;
+  return {
+    ...entry,
+    estimatedCompactionCeilingTokens: ceiling,
+    estimatedThresholdTokens: thresholdTokens,
+    estimatedMarginTokens: margin,
+    room: margin < PREPARATION_ALLOWANCE_TOKENS ? "may_be_too_small" : "estimated",
+  };
+}
+
 function buildPlan(
   nodes: NodeEntry[],
   thresholds: CompactPlanThresholds,
   incompleteRigs: IncompleteRig[],
   automaticCompaction: AutomaticCompactionSetting,
+  antigravityAutomaticCompaction: AutomaticCompactionSetting,
 ): CompactPlanResult {
   const candidates: CandidateEntry[] = [];
   const blocked: BlockedEntry[] = [];
@@ -490,6 +596,20 @@ function buildPlan(
       explicitAuthorizationRequired: true,
     },
     thresholdRoom: nodes.filter(isClaude).map((node) => thresholdRoom(node, automaticCompaction.thresholdPercent)),
+    antigravity: {
+      seatCount: nodes.filter(isAntigravity).length,
+      policy: {
+        automaticCompactionEnabled: antigravityAutomaticCompaction.enabled,
+        automaticCompactionThresholdPercent: antigravityAutomaticCompaction.thresholdPercent,
+        automaticCompactionUnavailableReason: antigravityAutomaticCompaction.unavailableReason,
+        automaticCompactionThresholdSource: antigravityAutomaticCompaction.thresholdSource,
+        thresholdRoomAssumptions: {
+          preparationAllowanceTokens: PREPARATION_ALLOWANCE_TOKENS,
+          minimumFigureForCeilingEstimate: MIN_ANTIGRAVITY_FIGURE_FOR_CEILING_ESTIMATE,
+        },
+      },
+      thresholdRoom: nodes.filter(isAntigravity).map((node) => antigravityThresholdRoom(node, antigravityAutomaticCompaction.thresholdPercent)),
+    },
     recommendedOrder: candidates
       .map((candidate) => candidate.session)
       .filter((session): session is string => Boolean(session)),
@@ -541,6 +661,41 @@ function thresholdRoomLines(plan: CompactPlanResult): string[] {
   return lines;
 }
 
+function antigravityPolicySummary(antigravity: AntigravityCompactPlanSection): string {
+  const { automaticCompactionEnabled: enabled, automaticCompactionThresholdPercent: thresholdPercent, automaticCompactionUnavailableReason: reason } = antigravity.policy;
+  if (enabled == null || thresholdPercent == null) {
+    return `Antigravity automatic compaction: couldn't be read${reason ? `: ${reason}` : ""}; run \`rig config\` to check it.`;
+  }
+  if (enabled) {
+    return `Antigravity automatic compaction: on, at ${thresholdPercent}% (policies.antigravity_compaction.threshold_percent).`;
+  }
+  return `Antigravity automatic compaction: off (its threshold setting policies.antigravity_compaction.threshold_percent is ${thresholdPercent}%).`;
+}
+
+function antigravityThresholdRoomLines(antigravity: AntigravityCompactPlanSection): string[] {
+  const { thresholdRoom: rooms, policy } = antigravity;
+  if (rooms.length === 0 || policy.automaticCompactionThresholdPercent == null) return [];
+  const source = { env: "set by the environment", file: "set in the config file", default: "the default" }[policy.automaticCompactionThresholdSource ?? "default"];
+  const estimated = rooms.filter((room) => room.room !== "unknown");
+  const tight = rooms.filter((room) => room.room === "may_be_too_small");
+  const unverified = estimated.filter((room) => room.sample.conversationBinding === "unverified").length;
+  const lines = [`Antigravity threshold room at ${policy.automaticCompactionThresholdPercent}% (${source}${policy.automaticCompactionEnabled ? "" : "; automatic compaction is off"}): `
+    + `estimated for ${estimated.length} of ${rooms.length} Antigravity seats${unverified ? ` (${unverified} not matched to the seat's recorded conversation)` : ""}, `
+    + `${tight.length} may be too small; `
+    + `${rooms.length - estimated.length} unknown (--json says why).`];
+  for (const room of tight) {
+    lines.push(`  - ${room.session ?? room.logicalId}: about ${tokens(room.estimatedMarginTokens!)} tokens between the threshold `
+      + `(${tokens(room.estimatedThresholdTokens!)} of an estimated ${tokens(room.estimatedCompactionCeilingTokens!)}-token Antigravity compaction ceiling) `
+      + `and the ceiling (${tokens(room.estimatedCompactionCeilingTokens!)}). OpenRig's preparation turn needs about `
+      + `${tokens(policy.thresholdRoomAssumptions.preparationAllowanceTokens)}.`
+      + (room.sample.conversationBinding === "unverified" ? " (The sample couldn't be matched to the seat's recorded conversation.)" : ""));
+  }
+  if (estimated.length > 0) {
+    lines.push("  Antigravity ceilings are estimated dynamically from totalInputTokens / (compactionUsedPercentage / 100); no Claude buffer constant is applied. Nothing here changes when compaction runs.");
+  }
+  return lines;
+}
+
 function printHuman(plan: CompactPlanResult): void {
   console.log("READ-ONLY PLAN - does not compact");
   if (plan.incompleteRigs.length > 0) {
@@ -550,6 +705,10 @@ function printHuman(plan: CompactPlanResult): void {
   console.log(`Plan thresholds (this plan's own, not the automatic compaction setting): ${plan.policy.thresholdTokens} estimated tokens; ${plan.policy.thresholdPercent}% when context window size is missing.`);
   console.log(automaticCompactionSummary(plan.policy));
   for (const line of thresholdRoomLines(plan)) console.log(line);
+  if (plan.antigravity.seatCount > 0) {
+    console.log(antigravityPolicySummary(plan.antigravity));
+    for (const line of antigravityThresholdRoomLines(plan.antigravity)) console.log(line);
+  }
   console.log(`Summary: ${plan.summary.candidateCount} candidates | ${plan.summary.blockedCount} blocked | ${plan.summary.skippedCount} skipped`);
   console.log();
 
@@ -613,6 +772,7 @@ Examples:
       }
 
       let automaticCompaction: AutomaticCompactionSetting;
+      let antigravityAutomaticCompaction: AutomaticCompactionSetting;
       try {
         const store = new ConfigStore(deps.configPath);
         const config = store.resolve();
@@ -622,14 +782,27 @@ Examples:
           thresholdSource: store.resolveWithSource("policies.claude_compaction.threshold_percent").source as AutomaticCompactionSetting["thresholdSource"],
           unavailableReason: null,
         };
+        antigravityAutomaticCompaction = {
+          enabled: config.policies.antigravityCompaction.enabled,
+          thresholdPercent: config.policies.antigravityCompaction.thresholdPercent,
+          thresholdSource: store.resolveWithSource("policies.antigravity_compaction.threshold_percent").source as AutomaticCompactionSetting["thresholdSource"],
+          unavailableReason: null,
+        };
       } catch (err) {
         // The plan is still useful without the setting; report it as unknown rather than
         // showing a default the person may not have configured, and keep the plan.
+        const unavailableReason = err instanceof Error ? err.message : String(err);
         automaticCompaction = {
           enabled: null,
           thresholdPercent: null,
           thresholdSource: null,
-          unavailableReason: err instanceof Error ? err.message : String(err),
+          unavailableReason,
+        };
+        antigravityAutomaticCompaction = {
+          enabled: null,
+          thresholdPercent: null,
+          thresholdSource: null,
+          unavailableReason,
         };
       }
 
@@ -703,7 +876,7 @@ Examples:
           }
         }
 
-        const plan = buildPlan(allNodes, thresholds.value, incompleteRigs, automaticCompaction);
+        const plan = buildPlan(allNodes, thresholds.value, incompleteRigs, automaticCompaction, antigravityAutomaticCompaction);
         if (opts.json) {
           console.log(JSON.stringify(plan, null, 2));
         } else {

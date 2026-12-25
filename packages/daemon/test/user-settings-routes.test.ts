@@ -43,6 +43,15 @@ function clearEnv(): () => void {
     "OPENRIG_POLICIES_CODEX_COMPACTION_MESSAGE_FILE_PATH",
     "OPENRIG_POLICIES_CODEX_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
     "OPENRIG_POLICIES_CODEX_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_PREPARATION_ROOT",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_ENABLED",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_THRESHOLD_PERCENT",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_PRE_COMPACT_INSTRUCTION",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_COMPACT_INSTRUCTION",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_MESSAGE_INLINE",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_MESSAGE_FILE_PATH",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION",
+    "OPENRIG_POLICIES_ANTIGRAVITY_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES",
   ];
   const saved: Record<string, string | undefined> = {};
   for (const k of keys) {
@@ -169,9 +178,12 @@ describe("config routes (User Settings v0)", () => {
     // + 1 policies.claude_compaction.live_conversation_max_delay_minutes (#4839 opt-in live-conversation delay; default 0, off).
     // + 1 files.studio_socket (the local Studio Files service's socket; default empty, none).
     // + 9 policies.codex_compaction.* (independent Codex pre-compaction policy; default off, threshold 85%).
-    expect(Object.keys(body.settings).length).toBe(136);
+    // + 9 policies.antigravity_compaction.* (independent Antigravity compaction policy; default off, threshold 80%).
+    expect(Object.keys(body.settings).length).toBe(145);
     expect(body.settings["policies.codex_compaction.enabled"]).toMatchObject({ value: false, source: "default", defaultValue: false });
     expect(body.settings["policies.codex_compaction.threshold_percent"]).toMatchObject({ value: 85, source: "default", defaultValue: 85 });
+    expect(body.settings["policies.antigravity_compaction.enabled"]).toMatchObject({ value: false, source: "default", defaultValue: false });
+    expect(body.settings["policies.antigravity_compaction.threshold_percent"]).toMatchObject({ value: 80, source: "default", defaultValue: 80 });
     expect(body.settings["retention.recaps_keep"]).toMatchObject({ value: 0, source: "default", defaultValue: 0 });
     expect(body.settings["queue.stuck_sweep_max_rows_per_pass"]).toMatchObject({ value: 200, source: "default", defaultValue: 200 });
     expect(body.settings["daemon.queue_wait_max_seconds"]).toMatchObject({ value: 50, source: "default", defaultValue: 50 });

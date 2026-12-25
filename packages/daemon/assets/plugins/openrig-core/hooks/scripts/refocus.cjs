@@ -619,13 +619,17 @@ function runsForThisSeatsProject(env = process.env) {
   let input = {};
   try { input = JSON.parse((await readStdin()) || "{}") || {}; } catch {}
   const harness = runtime();
-  const rawEvent = input.hook_event_name || input.hookEventName || "UserPromptSubmit";
-  if (harness === "antigravity" && rawEvent === "PreInvocation" && typeof input.invocationNum === "number" && input.invocationNum !== 0) {
+  const rawEvent = input.hook_event_name || input.hookEventName || input.hookEvent || "UserPromptSubmit";
+  const invNum = typeof input.invocationNum === "number"
+    ? input.invocationNum
+    : typeof input.invocation_num === "number"
+      ? input.invocation_num
+      : null;
+  if (harness === "antigravity" && rawEvent === "PreInvocation" && invNum !== null && invNum !== 0) {
     process.exit(0);
   }
-  const event = harness === "antigravity" && rawEvent === "PreInvocation" ? "UserPromptSubmit" : rawEvent;
-  const prepareForOmp = harness === "omp" && event === "UserPromptSubmit" && input.omp_prepare === true;
-  const acceptForOmp = harness === "omp" && event === "OmpRefocusAccepted";
+  const prepareForOmp = harness === "omp" && rawEvent === "UserPromptSubmit" && input.omp_prepare === true;
+  const acceptForOmp = harness === "omp" && rawEvent === "OmpRefocusAccepted";
 
   // The acknowledgement is never an actionable restore turn. The managed
   // marker below also holds earlier/later peer messages, not just this prompt.
@@ -633,7 +637,9 @@ function runsForThisSeatsProject(env = process.env) {
     ? input.prompt.trim()
     : typeof input.lastUserInput === "string"
       ? input.lastUserInput.trim()
-      : "";
+      : typeof input.last_user_input === "string"
+        ? input.last_user_input.trim()
+        : "";
   // Claude can wrap a complete submitted message as pasted content. Unwrap only
   // that envelope; a peer quoting a restore request is still an ordinary prompt.
   // Check the delimiters separately: overlapping whitespace/wildcard matches can
@@ -645,11 +651,10 @@ function runsForThisSeatsProject(env = process.env) {
     && rawPrompt.endsWith(closing)
     ? rawPrompt.slice(opening[0].length, -closing.length).trim()
     : rawPrompt;
-  if (event === "UserPromptSubmit" && prompt.startsWith("OpenRig post-compaction turn boundary.")) process.exit(0);
 
   // Fresh-session orientation is the default onboarding pack's job. Even a manually invoked hook must
   // no-op here, so a stale registration cannot corrupt the world install.
-  if (event === "SessionStart") process.exit(0);
+  if (rawEvent === "SessionStart") process.exit(0);
 
   const seat = process.env.OPENRIG_SESSION_NAME || "unknown-seat";
   const home = process.env.OPENRIG_HOME || path.join(process.env.HOME || "/tmp", ".openrig");
@@ -669,12 +674,56 @@ function runsForThisSeatsProject(env = process.env) {
     for (const v of vals) if (typeof v === "string" && v.trim()) return v.trim();
     return null;
   };
-  const transcriptIdentity = input.transcript_path
-    ? path.basename(input.transcript_path, ".jsonl")
-    : input.transcriptPath
-      ? path.basename(input.transcriptPath, ".jsonl")
-      : null;
+  const normalizeAntigravityTranscript = (filePath) => {
+    const trimmed = firstString(filePath);
+    if (!trimmed) return null;
+    return path.basename(trimmed) === "transcript.jsonl"
+      ? path.join(path.dirname(trimmed), "transcript_full.jsonl")
+      : trimmed;
+  };
+  const brainUuidMatch = transcriptPath
+    ? /[\\/]brain[\\/]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[\\/]/i.exec(transcriptPath)
+    : null;
+  const transcriptIdentity = brainUuidMatch
+    ? brainUuidMatch[1]
+    : input.transcript_path
+      ? path.basename(input.transcript_path, ".jsonl")
+      : input.transcriptPath
+        ? path.basename(input.transcriptPath, ".jsonl")
+        : null;
   const identity = firstString(input.session_id, input.sessionId, input.conversationId, input.conversation_id, transcriptIdentity);
+
+  const terminationReason = firstString(input.terminationReason, input.termination_reason) || "";
+  const readMatchingRestoreMarker = () => {
+    for (const suffix of [".expected.json", ".json"]) {
+      try {
+        const marker = JSON.parse(fs.readFileSync(path.join(home, "compaction", "restore-pending", seatKey + suffix), "utf8"));
+        if (marker.sessionName !== seat) continue;
+        if (marker.sessionId) {
+          if (marker.sessionId !== identity) continue;
+        } else {
+          if (!transcriptPath) continue;
+          const markerTp = harness === "antigravity" ? normalizeAntigravityTranscript(marker.transcriptPath) : marker.transcriptPath;
+          const currentTp = harness === "antigravity" ? normalizeAntigravityTranscript(transcriptPath) : transcriptPath;
+          if (!markerTp || markerTp !== currentTp) continue;
+        }
+        return marker;
+      } catch {}
+    }
+    return null;
+  };
+  const antigravityCompactStop = harness === "antigravity"
+    && rawEvent === "Stop"
+    && input.fullyIdle !== false
+    && terminationReason === "TERMINAL_CUSTOM_HOOK"
+    && (/^\/compact(?:\s|$)/.test(prompt) || Boolean(identity && readMatchingRestoreMarker()));
+  const event = harness === "antigravity" && rawEvent === "PreInvocation"
+    ? "UserPromptSubmit"
+    : antigravityCompactStop
+      ? "PostCompact"
+      : rawEvent;
+  if (event === "UserPromptSubmit" && prompt.startsWith("OpenRig post-compaction turn boundary.")) process.exit(0);
+  if (harness === "antigravity" && event === "UserPromptSubmit" && /^\/compact(?:\s|$)/.test(prompt)) process.exit(0);
 
   // Bounded, deterministic, collision-stable key: lossy sanitization or truncation
   // appends a stable short hash of the full pre-sanitization identity, so distinct
@@ -788,19 +837,12 @@ function runsForThisSeatsProject(env = process.env) {
     if (!due) return;
 
     if (event !== "UserPromptSubmit") {
-      if (event === "PostCompact" && harness === "claude") {
-        // PreCompact records whether THIS compact was initiated by the enforcer.
-        // A manual /compact overwrites the marker with false; other occupants
-        // cannot hold this session. Read the early sentinel first if it survives.
-        state.managedRestorePending = false;
-        for (const suffix of [".expected.json", ".json"]) {
-          try {
-            const marker = JSON.parse(fs.readFileSync(path.join(home, "compaction", "restore-pending", seatKey + suffix), "utf8"));
-            if (marker.sessionName !== seat || (marker.sessionId ? marker.sessionId !== identity : !transcriptPath || marker.transcriptPath !== transcriptPath)) continue;
-            state.managedRestorePending = marker.managedRefocusPending === true;
-            break;
-          } catch {}
-        }
+      if (event === "PostCompact" && (harness === "claude" || harness === "antigravity")) {
+        // PreCompact (Claude) or the daemon pre-compact hook (Antigravity) records whether THIS
+        // compact was initiated by the enforcer. A manual /compact overwrites or omits the marker;
+        // other occupants cannot hold this session. Read the early sentinel first if it survives.
+        const marker = readMatchingRestoreMarker();
+        state.managedRestorePending = marker?.managedRefocusPending === true;
         if (state.managedRestorePending) state.managedRestorePendingAt = new Date().toISOString();
         else delete state.managedRestorePendingAt;
       }
@@ -839,12 +881,14 @@ function runsForThisSeatsProject(env = process.env) {
       process.stderr.write("refocus: another hook is delivering. Any later pending work stays queued\n");
       return;
     }
-    if (harness === "claude" && state.managedRestorePending) {
+    if ((harness === "claude" || harness === "antigravity") && state.managedRestorePending) {
       const heldFor = Date.now() - Date.parse(state.managedRestorePendingAt);
+      const isManagedRestore = harness === "antigravity"
+        ? prompt.startsWith("Please respond to this normal user message now by restoring this Antigravity session after compaction.")
+        : prompt.startsWith("Please respond to this normal user message now by restoring this Claude session after compaction.");
       // Missing/invalid timestamps from older state, or a clock moving backwards,
       // cannot establish a live hold. No timer or extra turn is created here.
-      if (heldFor >= 0 && heldFor < MANAGED_RESTORE_HOLD_MS
-        && !prompt.startsWith("Please respond to this normal user message now by restoring this Claude session after compaction.")) return;
+      if (heldFor >= 0 && heldFor < MANAGED_RESTORE_HOLD_MS && !isManagedRestore) return;
       delete state.managedRestorePending;
       delete state.managedRestorePendingAt;
     }

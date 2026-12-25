@@ -285,7 +285,7 @@ export class SeatStatusService {
   }
 
   private refocusStatus(entry: NodeInventoryEntry): Pick<SeatStatus, "refocus"> {
-    if ((entry.runtime !== "claude-code" && entry.runtime !== "codex") || !entry.canonicalSessionName) return {};
+    if ((entry.runtime !== "claude-code" && entry.runtime !== "codex" && entry.runtime !== "antigravity") || !entry.canonicalSessionName) return {};
     // The same home the hook resolves (refocus.cjs).
     const home = this.env.OPENRIG_HOME || path.join(this.env.HOME || "/tmp", ".openrig");
     return { refocus: readRefocusRecord(home, entry.canonicalSessionName, entry.resumeToken ?? null) };

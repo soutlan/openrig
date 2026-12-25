@@ -1632,14 +1632,18 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
     targetRoot: getDefaultOpenRigPath("agent-images"),
   });
 
+  const { resolveAntigravityTranscriptPath } = await import("./domain/antigravity-compact-evidence.js");
   const continuityPolicyMaterializer = new ContinuityPolicyMaterializer(
     watchdogJobsRepoInstance,
     ({ sessionId }) => {
-      const row = db.prepare("SELECT resume_token, node_id FROM sessions WHERE id = ?").get(sessionId) as
-        | { resume_token: string | null; node_id: string }
+      const row = db.prepare("SELECT s.resume_token, s.node_id, n.runtime FROM sessions s JOIN nodes n ON n.id = s.node_id WHERE s.id = ?").get(sessionId) as
+        | { resume_token: string | null; node_id: string; runtime: string | null }
         | undefined;
       const token = row?.resume_token;
       if (!token) return null;
+      if (row.runtime === "antigravity") {
+        return resolveAntigravityTranscriptPath(token, daemonHome);
+      }
       // The seat's own Claude config dir when it declares one, where its transcripts are.
       const claudeRoot = claudeConfigRootFor(db, row?.node_id);
       return findClaudeTranscriptByToken(nodePath.join(claudeRoot, "projects"), token);
@@ -3588,6 +3592,11 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
   const { CompactionEnforcerRegistry } = await import("./domain/compaction-enforcer-registry.js");
   const { createCodexCompactionRuntimeSpec } = await import("./domain/codex-compaction-spec.js");
   const { codexCompactEvidenceSince } = await import("./domain/codex-compact-evidence.js");
+  const { createAntigravityCompactionRuntimeSpec } = await import("./domain/antigravity-compaction-spec.js");
+  const {
+    antigravityCompactEvidenceSince,
+    createAntigravityCompactSignalSince,
+  } = await import("./domain/antigravity-compact-evidence.js");
   const {
     reportCodexEarlyNativeCompaction,
     reportCodexMissingRecap,
@@ -3650,6 +3659,34 @@ export async function createDaemon(opts?: DaemonOptions): Promise<DaemonResult> 
               reportCodexMissingRecap(db, queueRepoInstance, sessionName, info, recoveryInability),
             onUnconfirmedCompaction: (sessionName, info) =>
               reportCodexUnconfirmedCompaction(db, queueRepoInstance, sessionName, info, recoveryInability),
+          }),
+        ],
+        [
+          "antigravity",
+          new ClaudeCompactionEnforcer(compactionSettingsStore, deps.sessionTransport, {
+            ...sharedCompactionOpts,
+            spec: createAntigravityCompactionRuntimeSpec({ homeDir: daemonHome }),
+            // Antigravity confirms bare /compact via paired Stop(TERMINAL_CUSTOM_HOOK) + CHECKPOINT (DONE)
+            // in transcript_full.jsonl (or read-only conversations/<id>.db fallback). Never releases on Stop alone.
+            compactSignalSince: createAntigravityCompactSignalSince({
+              db,
+              homeDir: daemonHome,
+              resolveSessionContext: (sessionName) => {
+                const physical = physicalSessionName(db, sessionName);
+                const row = db.prepare(
+                  "SELECT node_id, resume_token FROM sessions WHERE session_name = ? ORDER BY id DESC LIMIT 1",
+                ).get(physical) as { node_id: string; resume_token: string | null } | undefined;
+                const usage = row ? contextUsageStore.getForNode(row.node_id, physical) : null;
+                return {
+                  sessionId: usage?.sessionId ?? row?.resume_token ?? null,
+                  transcriptPath: usage?.transcriptPath ?? null,
+                };
+              },
+              isRegisteredOccupantGeneration: (nodeId, gen) => sessionRegistry.isOccupantGenerationRegistered(nodeId, gen),
+              isOccupantContinuedByAdoption: (nodeId, gen) => sessionRegistry.isOccupantContinuedByAdoption(nodeId, gen),
+            }),
+            compactTranscriptEvidence: (transcriptPath, sinceMs, sessionId) =>
+              antigravityCompactEvidenceSince(transcriptPath, sinceMs, { sessionId, homeDir: daemonHome }),
           }),
         ],
       ])

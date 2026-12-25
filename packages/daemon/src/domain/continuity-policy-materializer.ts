@@ -159,7 +159,7 @@ function watchdogSpec(input: {
 function materializesContinuityJobs(
   input: Pick<ContinuityPolicyMaterializationInput, "runtime" | "compactionStrategy">,
 ): boolean {
-  return input.runtime === "claude-code" &&
+  return (input.runtime === "claude-code" || input.runtime === "antigravity") &&
     (input.compactionStrategy === "apprentice-handover" || input.compactionStrategy === "managed-compaction");
 }
 

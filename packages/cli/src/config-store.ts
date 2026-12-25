@@ -15,6 +15,16 @@ import {
   type CodexCompactionPolicy,
 } from "@openrig/daemon/codex-compaction-settings";
 import {
+  ANTIGRAVITY_COMPACTION_DEFAULTS,
+  ANTIGRAVITY_COMPACTION_ENV_MAP,
+  ANTIGRAVITY_COMPACTION_KEY_TO_PATH,
+  ANTIGRAVITY_COMPACTION_SETTINGS_KEYS,
+  validateAntigravityCompactionLiveConversationMaxDelayMinutes,
+  validateAntigravityCompactionPreparationRoot,
+  validateAntigravityCompactionThresholdPercent,
+  type AntigravityCompactionPolicy,
+} from "@openrig/daemon/antigravity-compaction-settings";
+import {
   getDefaultOpenRigPath,
   readOpenRigEnv,
 } from "./openrig-compat.js";
@@ -175,6 +185,7 @@ export interface RiggedConfig {
       liveConversationMaxDelayMinutes: number;
     };
     codexCompaction: CodexCompactionPolicy;
+    antigravityCompaction: AntigravityCompactionPolicy;
     idleGateQitem: {
       scanIntervalSeconds: number;
       activeWakeIntervalSeconds: number;
@@ -402,6 +413,7 @@ const DEFAULTS = {
       liveConversationMaxDelayMinutes: 0,
     },
     codexCompaction: { ...CODEX_COMPACTION_DEFAULTS },
+    antigravityCompaction: { ...ANTIGRAVITY_COMPACTION_DEFAULTS },
     idleGateQitem: {
       scanIntervalSeconds: 60,
       activeWakeIntervalSeconds: 900,
@@ -604,6 +616,7 @@ export const VALID_KEYS = [
   "policies.claude_compaction.post_restore_audit_instruction",
   "policies.claude_compaction.live_conversation_max_delay_minutes",
   ...CODEX_COMPACTION_SETTINGS_KEYS,
+  ...ANTIGRAVITY_COMPACTION_SETTINGS_KEYS,
   "policies.idle_gate_qitem.scan_interval_seconds",
   "policies.idle_gate_qitem.active_wake_interval_seconds",
   // B6 founder ruling — idle-gate auto-registration is NOT default-on; twin of
@@ -774,6 +787,7 @@ export const ENV_MAP: Record<ValidKey, { primary: string; legacy?: string }> = {
   "policies.claude_compaction.post_restore_audit_instruction": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_POST_RESTORE_AUDIT_INSTRUCTION" },
   "policies.claude_compaction.live_conversation_max_delay_minutes": { primary: "OPENRIG_POLICIES_CLAUDE_COMPACTION_LIVE_CONVERSATION_MAX_DELAY_MINUTES" },
   ...CODEX_COMPACTION_ENV_MAP,
+  ...ANTIGRAVITY_COMPACTION_ENV_MAP,
   "policies.idle_gate_qitem.scan_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_SCAN_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.active_wake_interval_seconds": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_ACTIVE_WAKE_INTERVAL_SECONDS" },
   "policies.idle_gate_qitem.auto_register": { primary: "OPENRIG_POLICIES_IDLE_GATE_QITEM_AUTO_REGISTER" },
@@ -911,6 +925,7 @@ const KEY_TO_PATH: Record<ValidKey, string[]> = {
   "policies.claude_compaction.post_restore_audit_instruction": ["policies", "claudeCompaction", "postRestoreAuditInstruction"],
   "policies.claude_compaction.live_conversation_max_delay_minutes": ["policies", "claudeCompaction", "liveConversationMaxDelayMinutes"],
   ...CODEX_COMPACTION_KEY_TO_PATH,
+  ...ANTIGRAVITY_COMPACTION_KEY_TO_PATH,
   "policies.idle_gate_qitem.scan_interval_seconds": ["policies", "idleGateQitem", "scanIntervalSeconds"],
   "policies.idle_gate_qitem.active_wake_interval_seconds": ["policies", "idleGateQitem", "activeWakeIntervalSeconds"],
   "policies.idle_gate_qitem.auto_register": ["policies", "idleGateQitem", "autoRegister"],
@@ -1398,6 +1413,9 @@ const KEY_CONSTRAINTS: Partial<Record<ValidKey, (raw: string, coerced: string | 
   "policies.codex_compaction.preparation_root": validateCodexCompactionPreparationRoot,
   "policies.codex_compaction.threshold_percent": validateCodexCompactionThresholdPercent,
   "policies.codex_compaction.live_conversation_max_delay_minutes": validateCodexCompactionLiveConversationMaxDelayMinutes,
+  "policies.antigravity_compaction.preparation_root": validateAntigravityCompactionPreparationRoot,
+  "policies.antigravity_compaction.threshold_percent": validateAntigravityCompactionThresholdPercent,
+  "policies.antigravity_compaction.live_conversation_max_delay_minutes": validateAntigravityCompactionLiveConversationMaxDelayMinutes,
   "snapshots.periodic.interval_seconds": (raw, coerced) => {
     if (!/^-?\d+$/.test((raw ?? "").trim())) {
       throw new Error(
@@ -1748,6 +1766,17 @@ export class ConfigStore {
           messageFilePath: v("policies.codex_compaction.message_file_path") as string,
           postRestoreAuditInstruction: v("policies.codex_compaction.post_restore_audit_instruction") as string,
           liveConversationMaxDelayMinutes: v("policies.codex_compaction.live_conversation_max_delay_minutes") as number,
+        },
+        antigravityCompaction: {
+          preparationRoot: v("policies.antigravity_compaction.preparation_root") as string,
+          enabled: v("policies.antigravity_compaction.enabled") as boolean,
+          thresholdPercent: v("policies.antigravity_compaction.threshold_percent") as number,
+          preCompactInstruction: v("policies.antigravity_compaction.pre_compact_instruction") as string,
+          compactInstruction: v("policies.antigravity_compaction.compact_instruction") as string,
+          messageInline: v("policies.antigravity_compaction.message_inline") as string,
+          messageFilePath: v("policies.antigravity_compaction.message_file_path") as string,
+          postRestoreAuditInstruction: v("policies.antigravity_compaction.post_restore_audit_instruction") as string,
+          liveConversationMaxDelayMinutes: v("policies.antigravity_compaction.live_conversation_max_delay_minutes") as number,
         },
         seatScale: {
           enabled: v("policies.seat_scale.enabled") === true,

@@ -47,6 +47,8 @@ export interface CompactionRuntimeSpec {
   readonly runtimeLabel: string;
   /** Resolve this runtime's independent compaction policy snapshot from SettingsStore. */
   resolvePolicy(settingsStore: SettingsStore): CompactionPolicySnapshot;
+  /** Optional fallback transcript path lookup by native conversation id when the attempt/poll lacks one. */
+  resolveTranscriptPath?(sessionId: string): string | null;
   /** Require a known native conversation id (`sessionId`) before starting preparation (unless `--skip-map`). */
   readonly requireConversationIdForPreparation?: boolean;
   /** Build the completion marker for a preparation attempt. */
