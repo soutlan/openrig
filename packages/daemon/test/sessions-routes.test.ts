@@ -1176,6 +1176,57 @@ describe("Session routes", () => {
     expect(Array.isArray(body.recentEvents)).toBe(true);
   });
 
+  it("GET /api/rigs/:rigId/nodes/:logicalId includes activityState matching the list route", async () => {
+    const arb = {
+      activity: "idle-at-prompt" as const,
+      needsInput: { count: 1, reason: "selection_prompt" },
+      needsInputEvidence: { rung: "needs-input-chrome" as const, observedAt: "2026-12-25T21:47:36.000Z" },
+      decidedBy: "window-sampling" as const,
+      seq: 41,
+      lastSwap: null,
+    };
+    const seatActivityService = {
+      getSeatActivity: (session: string) =>
+        session === "build-hugo@digger"
+          ? { isActiveWithinWindow: false, lastActivityAt: "2026-12-25T21:47:30.000Z", silenceWindowSeconds: 5 }
+          : null,
+      getSeatStateBySession: (session: string) => (session === "build-hugo@digger" ? arb : null),
+    };
+    const { app, rigRepo, sessionRegistry } = createTestApp(db, {
+      appDeps: { seatActivityService },
+    });
+    const rig = rigRepo.createRig("digger");
+    const hugo = rigRepo.addNode(rig.id, "build.hugo", { runtime: "codex" });
+    const vera = rigRepo.addNode(rig.id, "dev.vera", { runtime: "codex" });
+    sessionRegistry.registerSession(hugo.id, "build-hugo@digger");
+    sessionRegistry.registerSession(vera.id, "dev-vera@digger");
+
+    const [listRes, hugoRes, veraRes] = await Promise.all([
+      app.request(`/api/rigs/${rig.id}/nodes`),
+      app.request(`/api/rigs/${rig.id}/nodes/${encodeURIComponent("build.hugo")}`),
+      app.request(`/api/rigs/${rig.id}/nodes/${encodeURIComponent("dev.vera")}`),
+    ]);
+    expect(listRes.status).toBe(200);
+    expect(hugoRes.status).toBe(200);
+    expect(veraRes.status).toBe(200);
+    const listBody = (await listRes.json()) as Array<{ logicalId: string; activityState?: unknown }>;
+    const listHugo = listBody.find((n) => n.logicalId === "build.hugo");
+    const detailHugo = await hugoRes.json();
+    const detailVera = await veraRes.json();
+
+    expect(detailHugo.activityState).toEqual({
+      activity: "idle-at-prompt",
+      display: "needs-input",
+      needsInput: { count: 1, reason: "selection_prompt" },
+      decidedBy: "window-sampling",
+      seq: 41,
+      lastSwap: null,
+    });
+    expect(detailHugo.activityState).toEqual(listHugo?.activityState);
+    expect(detailHugo.arbitratedNeedsInput).toBe(true);
+    expect(detailVera.activityState).toBeNull();
+  });
+
   it("GET /api/rigs/:rigId/nodes/:logicalId -> 404 for unknown node", async () => {
     const { app, rigRepo } = createTestApp(db);
     const rig = rigRepo.createRig("test-rig");
