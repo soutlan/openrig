@@ -131,6 +131,12 @@ export interface CompactionRuntimeSpec {
     openrigHome: string;
     policy: CompactionPolicySnapshot;
   }): void;
+  /** Optional best-effort cleanup for a daemon-written pending restore marker when an attempt is not sent, cancelled, or unconfirmed. */
+  clearPendingRestoreMarker?(input: {
+    sessionName: string;
+    attemptId?: string | null;
+    openrigHome: string;
+  }): void;
   /** First post-compaction stage owed after `/compact` is confirmed (default: `"turn_boundary"`). */
   readonly firstPostCompactStage?: "turn_boundary" | "restore_prompt";
   /** When true, skip `compliance_prompt` if `policy.postRestoreAuditInstruction` is blank. Default: false. */

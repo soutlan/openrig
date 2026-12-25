@@ -73,9 +73,29 @@ interface TimedStep {
   at: number;
 }
 
-export function isCompactCommandContent(content: string): boolean {
+const USER_REQUEST_OPEN_RE = /^<USER_REQUEST(?:\s[^>]*)?>/i;
+const USER_REQUEST_CLOSE_RE = /<\/USER_REQUEST>/i;
+
+function unwrapUserRequestContent(content: string): string {
   const trimmed = content.trim();
-  return trimmed === "/compact" || /^\/compact(?:\s|$)/.test(trimmed);
+  const openMatch = USER_REQUEST_OPEN_RE.exec(trimmed);
+  if (!openMatch) return trimmed;
+  const afterOpen = trimmed.slice(openMatch[0].length);
+  let closeIdx = -1;
+  let searchIdx = 0;
+  while (searchIdx <= afterOpen.length) {
+    const match = USER_REQUEST_CLOSE_RE.exec(afterOpen.slice(searchIdx));
+    if (!match) break;
+    closeIdx = searchIdx + match.index;
+    searchIdx = closeIdx + match[0].length;
+  }
+  if (closeIdx < 0) return trimmed;
+  return afterOpen.slice(0, closeIdx).trim();
+}
+
+export function isCompactCommandContent(content: string): boolean {
+  const body = unwrapUserRequestContent(content);
+  return body === "/compact" || /^\/compact(?:\s|$)/.test(body);
 }
 
 /** Resolve the canonical `transcript_full.jsonl` path for a valid Antigravity conversation UUID. */
@@ -566,20 +586,32 @@ function readConversationDbEvidence(
 
     let earliest: number | undefined;
     const earliestRow = db.prepare(
-      "SELECT idx, metadata, step_payload FROM steps ORDER BY idx ASC LIMIT 1",
-    ).get() as { idx?: unknown; metadata?: Uint8Array | null; step_payload?: Uint8Array | null } | undefined;
+      `SELECT idx,
+        CASE WHEN length(metadata) <= ? THEN metadata ELSE NULL END AS metadata,
+        CASE WHEN metadata IS NULL AND length(step_payload) <= ? THEN step_payload ELSE NULL END AS step_payload
+       FROM steps ORDER BY idx ASC LIMIT 1`,
+    ).get(DB_MAX_STEP_BLOB_BYTES, DB_MAX_STEP_BLOB_BYTES) as { idx?: unknown; metadata?: Uint8Array | null; step_payload?: Uint8Array | null } | undefined;
     if (earliestRow) {
       const firstAt = decodeStepMetadataCreatedAtMs(earliestRow.metadata) ?? decodeStepPayloadCreatedAtMs(earliestRow.step_payload);
       if (firstAt !== null && Number.isFinite(firstAt)) earliest = firstAt;
     }
 
     const rows = db.prepare(
-      `SELECT idx, step_type, status, metadata, step_payload
+      `SELECT idx, step_type, status,
+        CASE WHEN length(metadata) <= ? THEN metadata ELSE NULL END AS metadata,
+        CASE WHEN (step_type = ? OR metadata IS NULL) AND length(step_payload) <= ? THEN step_payload ELSE NULL END AS step_payload
        FROM steps
        WHERE step_type IN (?, ?)
        ORDER BY idx DESC
        LIMIT ?`,
-    ).all(ANTIGRAVITY_DB_STEP_USER_INPUT, ANTIGRAVITY_DB_STEP_CHECKPOINT, DB_MAX_SCANNED_STEPS) as Array<{
+    ).all(
+      DB_MAX_STEP_BLOB_BYTES,
+      ANTIGRAVITY_DB_STEP_USER_INPUT,
+      DB_MAX_STEP_BLOB_BYTES,
+      ANTIGRAVITY_DB_STEP_USER_INPUT,
+      ANTIGRAVITY_DB_STEP_CHECKPOINT,
+      DB_MAX_SCANNED_STEPS,
+    ) as Array<{
       idx?: unknown;
       step_type?: unknown;
       status?: unknown;

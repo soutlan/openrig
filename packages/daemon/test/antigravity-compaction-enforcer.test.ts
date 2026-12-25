@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import BetterSqlite3 from "better-sqlite3";
@@ -18,6 +18,7 @@ import {
 import {
   ANTIGRAVITY_RESTORE_PROMPT_PREFIX,
   antigravityRestorePendingMarkerPath,
+  clearAntigravityRestorePendingMarker,
   createAntigravityCompactionRuntimeSpec,
 } from "../src/domain/antigravity-compaction-spec.js";
 import {
@@ -1011,5 +1012,201 @@ describe("Antigravity compaction enforcer, ContextMonitor, routes, continuity ov
     expect(h.enforcer.getEarlyNativeCompaction(h.agySession)).toBeNull();
     expect(h.codexEnforcer.getEarlyNativeCompaction(h.codexSession)).toBeNull();
     expect(h.sentTexts).toHaveLength(2);
+  });
+
+  // PR #5 P1-1 end-to-end regression: wrapped <USER_REQUEST>\n/compact\n</USER_REQUEST> in transcript_full.jsonl
+  // confirms without any SQLite DB and delivers restore + audit.
+  it("P1-1: confirms compaction and delivers restore/audit when transcript_full.jsonl wraps /compact in <USER_REQUEST>", async () => {
+    const h = setup({ agyEnabled: true, agyThreshold: 80, agyCompactInstruction: "preserve open review findings" });
+    vi.spyOn(Date, "now").mockImplementation(() => h.getNow());
+    const sample = {
+      nodeId: h.agyNodeId,
+      sessionName: h.agySession,
+      cwd: h.workspaceDir,
+      runtime: "antigravity" as const,
+      usedPercentage: 84,
+      sampledAt: new Date(h.getNow()).toISOString(),
+      transcriptPath: h.transcriptPath,
+      sessionId: AGY_UUID,
+    };
+
+    expect(await h.enforcer.maybeAutoCompact(sample)).toEqual({ triggered: true });
+    const prep = h.enforcer.getPreparationState(h.agySession)!;
+    writeFileSync(`${prep.mapPath}.tmp`, `# Restore map\n${prep.marker}\n`, "utf8");
+
+    expect(await h.enforcer.maybeAutoCompact(sample)).toEqual({ triggered: true });
+    expect(h.sentTexts[1]).toBe("/compact");
+
+    // Append real agy-format wrapped USER_INPUT + CHECKPOINT(DONE) with NO conversation DB on disk.
+    h.advance(2_000);
+    h.appendTranscript({
+      step_index: 1,
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: new Date(h.getNow()).toISOString(),
+      content: "<USER_REQUEST>\n/compact\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-25.\n</ADDITIONAL_METADATA>",
+    });
+    h.advance(1_000);
+    h.appendTranscript({
+      step_index: 2,
+      type: "CHECKPOINT",
+      status: "DONE",
+      created_at: new Date(h.getNow()).toISOString(),
+    });
+    h.recordStopEvent("TERMINAL_CUSTOM_HOOK", "gen-agy-1");
+
+    // Restore prompt + compliance audit deliver cleanly.
+    const restoreRes = await h.enforcer.maybeAutoCompact({ ...sample, usedPercentage: 22 });
+    expect(restoreRes).toEqual({ triggered: true });
+    expect(h.sentTexts[2]).toContain(ANTIGRAVITY_RESTORE_PROMPT_PREFIX);
+    expect(h.sentTexts[2]).toContain("preserve open review findings");
+
+    h.advance(1_000);
+    const auditRes = await h.enforcer.maybeAutoCompact({ ...sample, usedPercentage: 22 });
+    expect(auditRes).toEqual({ triggered: true });
+    expect(h.sentTexts[3]).toContain("audit your Antigravity compaction restore");
+  });
+
+  // PR #5 P2-1 regression: onBeforeCompactWrite failure (e.g. symlinked restore-pending dir) must
+  // classify as not_sent (never uncertain), send no /compact, and never trigger restore/audit.
+  it("P2-1: treats failed restore-pending marker write as not_sent and never sends /compact or restore/audit", async () => {
+    const h = setup({ agyEnabled: true, agyThreshold: 80 });
+    vi.spyOn(Date, "now").mockImplementation(() => h.getNow());
+    const sample = {
+      nodeId: h.agyNodeId,
+      sessionName: h.agySession,
+      cwd: h.workspaceDir,
+      runtime: "antigravity" as const,
+      usedPercentage: 84,
+      sampledAt: new Date(h.getNow()).toISOString(),
+      transcriptPath: h.transcriptPath,
+      sessionId: AGY_UUID,
+    };
+
+    expect(await h.enforcer.maybeAutoCompact(sample)).toEqual({ triggered: true });
+    const prep = h.enforcer.getPreparationState(h.agySession)!;
+    writeFileSync(`${prep.mapPath}.tmp`, `# Restore map\n${prep.marker}\n`, "utf8");
+
+    // Replace $OPENRIG_HOME/compaction/restore-pending with a symlink so writeAntigravityRestorePendingMarker throws.
+    const outsideDir = join(h.root, "outside-target");
+    mkdirSync(outsideDir, { recursive: true });
+    const compactionDir = join(h.homeDir, "compaction");
+    mkdirSync(compactionDir, { recursive: true });
+    symlinkSync(outsideDir, join(compactionDir, "restore-pending"));
+
+    const compactRes = await h.enforcer.maybeAutoCompact(sample);
+    expect(compactRes).toEqual({ triggered: false, reason: "send_failed" });
+    expect(h.sentTexts).toHaveLength(1); // only prep prompt; NO /compact!
+    expect(h.enforcer.hasPendingPostCompactStage(h.agySession)).toBe(false);
+    expect(h.enforcer.getPreparationState(h.agySession)?.reason).toBe("compact_prewrite_failed");
+    expect(h.enforcer.getPreparationState(h.agySession)?.compact).toBe("not_sent");
+    expect(h.enforcer.getPreparationState(h.agySession)?.status).toBe("stopped");
+
+    // Subsequent polls must NOT send restore or audit prompts!
+    h.advance(10_000);
+    await h.enforcer.maybeAutoCompact({ ...sample, usedPercentage: 20 });
+    expect(h.sentTexts).toHaveLength(1);
+  });
+
+  // PR #5 P2-3 regression: early native compaction with a finished-but-unpublished <map>.tmp
+  // publishes the map, carries map path + compact_instruction into recovery, and omits the nonexistent marker check.
+  it("P2-3: early native compaction publishes finished .tmp map, keeps compact_instruction, and omits nonexistent marker instruction", async () => {
+    const h = setup({ agyEnabled: true, agyThreshold: 80, agyCompactInstruction: "carry forward open migration blockers" });
+    vi.spyOn(Date, "now").mockImplementation(() => h.getNow());
+    const sample = {
+      nodeId: h.agyNodeId,
+      sessionName: h.agySession,
+      cwd: h.workspaceDir,
+      runtime: "antigravity" as const,
+      usedPercentage: 84,
+      sampledAt: new Date(h.getNow()).toISOString(),
+      transcriptPath: h.transcriptPath,
+      sessionId: AGY_UUID,
+    };
+
+    expect(await h.enforcer.maybeAutoCompact(sample)).toEqual({ triggered: true });
+    const prep = h.enforcer.getPreparationState(h.agySession)!;
+    // Seat finished writing <mapPath>.tmp with marker, then AGY natively auto-compacted BEFORE OpenRig polled!
+    writeFileSync(`${prep.mapPath}.tmp`, `# Completed draft map\n${prep.marker}\n`, "utf8");
+    h.advance(2_000);
+    h.appendTranscript({
+      step_index: 5,
+      type: "CHECKPOINT",
+      status: "DONE",
+      created_at: new Date(h.getNow()).toISOString(),
+    });
+
+    // Poll at dropped usage: early native compaction triggers recovery without ever sending /compact.
+    expect(await h.enforcer.maybeAutoCompact({ ...sample, usedPercentage: 18 })).toEqual({ triggered: true });
+    expect(h.sentTexts).toHaveLength(2); // prep + recovery (no /compact!)
+    expect(existsSync(prep.mapPath)).toBe(true);
+    expect(h.sentTexts[1]).toContain(ANTIGRAVITY_RESTORE_PROMPT_PREFIX);
+    expect(h.sentTexts[1]).toContain(prep.mapPath);
+    expect(h.sentTexts[1]).toContain("carry forward open migration blockers");
+    expect(h.sentTexts[1]).toContain("compacted natively");
+    expect(h.sentTexts[1]).not.toContain("First, check the daemon-written pending restore marker");
+  });
+
+  // PR #5 P2-4 regression: daemon-written markers are cleaned up on cancelPreparation and no_compact_boundary,
+  // and attempt-scoped cleanup never deletes a newer attempt's marker.
+  it("P2-4: removes pending restore markers on cancelPreparation and no_compact_boundary without touching newer attempts", async () => {
+    // (a) Cancel path after /compact was sent (awaiting signal).
+    const hCancel = setup({ agyEnabled: true, agyThreshold: 80, compactSignalWaitMs: 5_000 });
+    vi.spyOn(Date, "now").mockImplementation(() => hCancel.getNow());
+    const sampleA = {
+      nodeId: hCancel.agyNodeId,
+      sessionName: hCancel.agySession,
+      cwd: hCancel.workspaceDir,
+      runtime: "antigravity" as const,
+      usedPercentage: 84,
+      sampledAt: new Date(hCancel.getNow()).toISOString(),
+      transcriptPath: hCancel.transcriptPath,
+      sessionId: AGY_UUID,
+    };
+    expect(await hCancel.enforcer.maybeAutoCompact(sampleA)).toEqual({ triggered: true });
+    const prepA = hCancel.enforcer.getPreparationState(hCancel.agySession)!;
+    writeFileSync(`${prepA.mapPath}.tmp`, `# Map A\n${prepA.marker}\n`, "utf8");
+    expect(await hCancel.enforcer.maybeAutoCompact(sampleA)).toEqual({ triggered: true });
+
+    const markerPathA = antigravityRestorePendingMarkerPath(hCancel.homeDir, hCancel.agySession);
+    expect(existsSync(markerPathA)).toBe(true);
+    // Attempt-scoped cleanup with a mismatched attemptId must leave the current marker intact.
+    expect(clearAntigravityRestorePendingMarker({
+      sessionName: hCancel.agySession,
+      attemptId: "some-older-attempt",
+      openrigHome: hCancel.homeDir,
+    })).toBe(false);
+    expect(existsSync(markerPathA)).toBe(true);
+
+    // Cancelling the active attempt removes its marker.
+    hCancel.enforcer.cancelPreparation(hCancel.agySession);
+    expect(existsSync(markerPathA)).toBe(false);
+
+    // (b) no_compact_boundary path removes its unconfirmed attempt's marker.
+    const hUnconfirmed = setup({ agyEnabled: true, agyThreshold: 80, compactSignalWaitMs: 5_000 });
+    vi.spyOn(Date, "now").mockImplementation(() => hUnconfirmed.getNow());
+    const sampleB = {
+      nodeId: hUnconfirmed.agyNodeId,
+      sessionName: hUnconfirmed.agySession,
+      cwd: hUnconfirmed.workspaceDir,
+      runtime: "antigravity" as const,
+      usedPercentage: 84,
+      sampledAt: new Date(hUnconfirmed.getNow()).toISOString(),
+      transcriptPath: hUnconfirmed.transcriptPath,
+      sessionId: AGY_UUID,
+    };
+    expect(await hUnconfirmed.enforcer.maybeAutoCompact(sampleB)).toEqual({ triggered: true });
+    const prepB = hUnconfirmed.enforcer.getPreparationState(hUnconfirmed.agySession)!;
+    writeFileSync(`${prepB.mapPath}.tmp`, `# Map B\n${prepB.marker}\n`, "utf8");
+    expect(await hUnconfirmed.enforcer.maybeAutoCompact(sampleB)).toEqual({ triggered: true });
+
+    const markerPathB = antigravityRestorePendingMarkerPath(hUnconfirmed.homeDir, hUnconfirmed.agySession);
+    expect(existsSync(markerPathB)).toBe(true);
+
+    // Advance past compactSignalWaitMs with no CHECKPOINT -> ends as no_compact_boundary and removes marker.
+    hUnconfirmed.advance(10_000);
+    const resB = await hUnconfirmed.enforcer.maybeAutoCompact(sampleB);
+    expect(resB).toEqual({ triggered: false, reason: "no_compact_boundary" });
+    expect(existsSync(markerPathB)).toBe(false);
   });
 });

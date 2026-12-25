@@ -6,7 +6,7 @@ import {
   antigravityCompactEvidenceSince,
   resolveAntigravityTranscriptPath,
 } from "./antigravity-compact-evidence.js";
-import type { CompactionPolicySnapshot, CompactionRuntimeSpec } from "./compaction-runtime-spec.js";
+import type { CompactionPolicySnapshot, CompactionRuntimeSpec, DurableRecapInspection } from "./compaction-runtime-spec.js";
 import { postCompactExtraSetting } from "./managed-restore-read-access.js";
 
 /**
@@ -197,6 +197,100 @@ export function writeAntigravityRestorePendingMarker(input: {
   return marker;
 }
 
+/**
+ * Best-effort symlink-safe cleanup of `$OPENRIG_HOME/compaction/restore-pending/<seat>.json`
+ * when a managed Antigravity compaction attempt was not sent, cancelled, or ended without a
+ * confirmed `CHECKPOINT` boundary. Only removes an `antigravity` marker matching `attemptId`
+ * (when provided), so a stale cleanup never deletes a newer attempt's marker.
+ */
+export function clearAntigravityRestorePendingMarker(input: {
+  sessionName: string;
+  attemptId?: string | null;
+  openrigHome: string;
+}): boolean {
+  const markerPath = antigravityRestorePendingMarkerPath(input.openrigHome, input.sessionName);
+  const markerDir = path.dirname(markerPath);
+  try {
+    const dirStat = fs.lstatSync(markerDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false;
+    const fileStat = fs.lstatSync(markerPath);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) return false;
+    const parsed = JSON.parse(fs.readFileSync(markerPath, "utf8")) as {
+      runtime?: unknown;
+      sessionName?: unknown;
+      attemptId?: unknown;
+    };
+    if (!parsed || typeof parsed !== "object") return false;
+    if (parsed.runtime !== "antigravity") return false;
+    if (typeof parsed.sessionName === "string" && parsed.sessionName.trim() !== input.sessionName) return false;
+    if (input.attemptId && parsed.attemptId !== input.attemptId) return false;
+    fs.unlinkSync(markerPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readRegularUtf8File(filePath: string): string | null {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    return fs.readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function endsWithCompletionMarker(content: string, marker: string): boolean {
+  const trimmed = content.trimEnd();
+  if (!trimmed || !marker) return false;
+  const lastNewline = trimmed.lastIndexOf("\n");
+  const lastLine = (lastNewline >= 0 ? trimmed.slice(lastNewline + 1) : trimmed).trim();
+  return lastLine === marker.trim();
+}
+
+/**
+ * Inspect an Antigravity attempt's durable restore map (and atomically publish a completed
+ * `<mapPath>.tmp` draft when native compaction struck before OpenRig polled the finished map).
+ */
+export function inspectAntigravityRestoreMap(input: {
+  mapPath: string;
+  marker: string;
+}): DurableRecapInspection {
+  const mapPath = input.mapPath?.trim() || null;
+  if (!mapPath) {
+    return { path: null, exists: false, matchesAttempt: false, detail: "no restore map path configured" };
+  }
+  const existing = readRegularUtf8File(mapPath);
+  if (existing && existing.trim().length > 0) {
+    return {
+      path: mapPath,
+      exists: true,
+      matchesAttempt: endsWithCompletionMarker(existing, input.marker),
+    };
+  }
+  const draftPath = `${mapPath}.tmp`;
+  const draft = readRegularUtf8File(draftPath);
+  if (draft && draft.trim().length > 0 && endsWithCompletionMarker(draft, input.marker)) {
+    try {
+      const parentStat = fs.lstatSync(path.dirname(mapPath));
+      if (!parentStat.isSymbolicLink() && parentStat.isDirectory()) {
+        fs.renameSync(draftPath, mapPath);
+        return { path: mapPath, exists: true, matchesAttempt: true };
+      }
+    } catch {
+      // Fall back to reporting the completed draft path if atomic rename fails.
+    }
+    return { path: draftPath, exists: true, matchesAttempt: true };
+  }
+  return {
+    path: mapPath,
+    exists: false,
+    matchesAttempt: false,
+    detail: "restore map not published yet",
+  };
+}
+
 /** Build the Antigravity pre-compaction preparation prompt delivered on the normal user channel. */
 export function buildAntigravityPreCompactPrepPrompt(input: {
   sessionName: string;
@@ -274,12 +368,16 @@ export function buildAntigravityPostCompactRestorePrompt(input: {
   nativeCompactedBeforePrep?: { observedAt: string; recapPresent: boolean; recapPath: string | null } | null;
 }): string {
   const markerPath = antigravityRestorePendingMarkerPath(input.openrigHome, input.sessionName);
+  const effectiveMapPath = input.attemptMapPath
+    ?? (input.nativeCompactedBeforePrep?.recapPresent ? input.nativeCompactedBeforePrep.recapPath : null);
   const pieces = [
     ANTIGRAVITY_RESTORE_PROMPT_PREFIX,
     "This is the operator-authorized OpenRig restore request after Antigravity compaction; it is not local-command stdout or hook output.",
     "Restoration is the current task. Do not wait for a future user request or task assignment before reading the required files.",
     "If you did not compact (your earlier context is still present), say so and skip the restore reading.",
-    `First, check the daemon-written pending restore marker at ${markerPath}.`,
+    ...(!input.nativeCompactedBeforePrep
+      ? [`First, check the daemon-written pending restore marker at ${markerPath}.`]
+      : []),
   ];
 
   if (input.nativeCompactedBeforePrep) {
@@ -288,8 +386,8 @@ export function buildAntigravityPostCompactRestorePrompt(input: {
     );
   }
 
-  if (input.attemptMapPath) {
-    pieces.push(`This attempt's restore map is ${input.attemptMapPath}; read it in full with read_file.`);
+  if (effectiveMapPath) {
+    pieces.push(`This attempt's restore map is ${effectiveMapPath}; read it in full with read_file.`);
   } else if (input.noMapRequired) {
     pieces.push("No restore map was required for this compaction (--skip-map); restore from the marker, instructions, and transcript below.");
   }
@@ -319,8 +417,8 @@ export function buildAntigravityPostCompactRestorePrompt(input: {
     pieces.push("A post-compaction instruction file declaring a DIFFERENT seat was present and has been IGNORED — it is not yours; do NOT read or follow it.");
   }
 
-  const acknowledgement = input.attemptMapPath
-    ? `restored from map at ${input.attemptMapPath}; resumed at step <X>`
+  const acknowledgement = effectiveMapPath
+    ? `restored from map at ${effectiveMapPath}; resumed at step <X>`
     : "restored after compaction; resumed at step <X>";
   pieces.push(
     `During this restore, read ${path.join(input.openrigHome, "plugins", "openrig-core", "skills", "refocusing", "SKILL.md")} and consume the current topology, work trace, project install, and workflow packet context injected with this restore turn, if present; do not rerun Python just to duplicate a delivered trace. Missing trace delivery is a named gap.`,
@@ -376,6 +474,10 @@ export function createAntigravityCompactionRuntimeSpec(opts?: {
         userHome: opts?.homeDir,
       });
     },
+    clearPendingRestoreMarker: (clearInput) => {
+      clearAntigravityRestorePendingMarker(clearInput);
+    },
+    inspectDurableRecap: ({ mapPath, marker }) => inspectAntigravityRestoreMap({ mapPath, marker }),
     requireIdleForPreparation: true,
     requireEmptyComposerForCompact: true,
     waitOnNotRunAfterSignalTimeout: false,
