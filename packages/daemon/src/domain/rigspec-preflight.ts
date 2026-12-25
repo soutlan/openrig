@@ -21,6 +21,7 @@ const RUNTIME_COMMANDS: Record<string, string> = {
   "pi": "pi --version",
   "omp": "omp --version",
   "omp-tui": "omp --version",
+  "antigravity": "agy --version",
 };
 
 export function unverifiedModelWarning(seat: string, model: string): string {
@@ -548,6 +549,7 @@ async function preflightMembers(
     const piErrors = await verifyPiRuntimeAvailable(rigSpec, preflightCtx.exec, warnings);
     errors.push(...piErrors);
     errors.push(...await verifyOmpRuntimeAvailable(rigSpec, preflightCtx.exec));
+    errors.push(...await verifyAntigravityRuntimeAvailable(rigSpec, preflightCtx.exec));
     if (errors.length === 0 && !preflightCtx.materializeOnly) await warnRigLoginPath(loginTargets, preflightCtx.exec, warnings);
   }
 
@@ -678,6 +680,19 @@ export async function verifyOmpRuntimeAvailable(rigSpec: PodRigSpec, exec: ExecF
     const timedOut = runtimeProbeTimeout(err);
     if (timedOut) return [timedOut];
     return [`Runtime "omp" not available ('omp --version' failed: ${runtimeProbeFailure(err)}). If OMP is not installed, install Oh My Pi and ensure 'omp' is on PATH.`];
+  }
+}
+
+/** Probe Antigravity seats via `agy --version`. */
+export async function verifyAntigravityRuntimeAvailable(rigSpec: PodRigSpec, exec: ExecFn): Promise<string[]> {
+  if (!rigSpec.pods.some((pod) => pod.members.some((member) => member.runtime === "antigravity"))) return [];
+  try {
+    await exec(RUNTIME_COMMANDS["antigravity"]!);
+    return [];
+  } catch (err) {
+    const timedOut = runtimeProbeTimeout(err);
+    if (timedOut) return [timedOut];
+    return [`Runtime "antigravity" not available ('agy --version' failed: ${runtimeProbeFailure(err)}). Ensure the Antigravity CLI ('agy') is installed and on PATH.`];
   }
 }
 

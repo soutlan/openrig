@@ -88,6 +88,7 @@ export class SessionFingerprinter {
         const hint = cmuxMatch.runtime.includes("claude") ? "claude-code" as RuntimeHint
           : cmuxMatch.runtime.includes("codex") ? "codex" as RuntimeHint
           : cmuxMatch.runtime.toLowerCase() === "omp" || cmuxMatch.runtime.toLowerCase() === "oh-my-pi" ? "omp" as RuntimeHint
+          : cmuxMatch.runtime.toLowerCase() === "agy" || cmuxMatch.runtime.toLowerCase().includes("antigravity") ? "antigravity" as RuntimeHint
           : "unknown" as RuntimeHint;
         return { runtimeHint: hint, confidence: "highest", evidence };
       }
@@ -119,6 +120,12 @@ export class SessionFingerprinter {
         evidence.layerUsed = 1;
         evidence.processSignal = { command: pane.activeCommand, matched: "omp-tui" };
         return { runtimeHint: "omp-tui", confidence: "high", evidence };
+      }
+
+      if (processNameIs(cmd, "agy") || processNameIs(cmd, "agy.exe")) {
+        evidence.layerUsed = 1;
+        evidence.processSignal = { command: pane.activeCommand, matched: "agy" };
+        return { runtimeHint: "antigravity", confidence: "high", evidence };
       }
 
       if (SHELL_NAMES.has(cmd)) {
