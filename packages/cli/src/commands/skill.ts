@@ -112,8 +112,18 @@ export function skillCommand(depsOverride?: StatusDeps): Command {
         process.exitCode = 1;
         return;
       }
-      if (opts.runtime !== "claude-code" && opts.runtime !== "codex" && opts.runtime !== "omp-tui" && opts.runtime !== "antigravity") {
-        console.error("invalid_runtime: --runtime must be claude-code, codex, omp-tui or antigravity");
+      if (opts.runtime === "antigravity") {
+        const message = "antigravity_seat_required: Antigravity skills are isolated per seat and cannot be written to a shared workspace folder; re-run with --seat <session|self>";
+        if (opts.json) {
+          console.log(JSON.stringify({ ok: false, errors: [{ code: "antigravity_seat_required", message }] }, null, 2));
+        } else {
+          console.error(message);
+        }
+        process.exitCode = 1;
+        return;
+      }
+      if (opts.runtime !== "claude-code" && opts.runtime !== "codex" && opts.runtime !== "omp-tui") {
+        console.error("invalid_runtime: --runtime must be claude-code, codex or omp-tui (for antigravity, use --seat <session|self>)");
         process.exitCode = 1;
         return;
       }
@@ -277,7 +287,7 @@ different hashes have different bytes; that alone doesn't say which is newer or 
 
 What it doesn't say: whether a copy is safe to refresh or overwrite. For a managed copy in a working folder, run the
 read-only loadout check first (no --apply):
-  rig skill loadout --runtime <claude-code|codex|omp-tui|antigravity> --cwd <target> --project-root <project> --json
+  rig skill loadout --runtime <claude-code|codex|omp-tui> --cwd <target> --project-root <project> --json
 It reports each copy as current; stale, still OpenRig's last projection, so --apply can refresh it; conflicting;
 shadowed; or missing. Read the detail of conflicting and shadowed: conflicting can mean the bytes differ or that the
 target couldn't be inspected, which leaves any difference unknown, and a confirmed difference doesn't prove a
@@ -366,7 +376,7 @@ it. Don't move global skills into a project just to get a record.
         console.log("PASS: all active skills have provenance and verified freshness");
       }
       console.log("Refreshing a copy? This audit doesn't say whether that's safe. For a managed copy, run the read-only "
-        + "rig skill loadout --runtime <claude-code|codex|omp-tui|antigravity> --cwd <target> --project-root <project> --json first; "
+        + "rig skill loadout --runtime <claude-code|codex|omp-tui> --cwd <target> --project-root <project> --json first; "
         + "rig skill audit --help says what its answers mean.");
     });
 

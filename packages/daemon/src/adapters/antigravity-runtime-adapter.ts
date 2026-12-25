@@ -42,6 +42,7 @@ import {
   mergeAntigravityGuidanceBlock,
   projectAntigravitySeat,
   resolveAntigravitySeatStoragePaths,
+  writeSafeAntigravitySeatFile,
   type AntigravitySeatIdentity,
   type AntigravitySeatStoragePaths,
 } from "./antigravity-projection.js";
@@ -60,6 +61,7 @@ export interface AntigravityRuntimeAdapterDeps {
   agentsDir?: string;
   nodeExecutable?: string;
   resolveSeatIdentity?: (nodeId: string) => AntigravitySeatIdentity | null;
+  resolveSeatIdentityBySession?: (sessionName: string) => AntigravitySeatIdentity | null;
   boundPaneForSession?: (session: string) => string | null;
   listProcesses?: typeof listNativeProcessesOrThrow;
   /** Override OS homedir in tests so real ~/.gemini is never read or written. */
@@ -75,6 +77,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
   private readonly agentsDir?: string;
   private readonly nodeExecutable?: string;
   private readonly resolveSeatIdentity?: (nodeId: string) => AntigravitySeatIdentity | null;
+  private readonly resolveSeatIdentityBySession?: (sessionName: string) => AntigravitySeatIdentity | null;
   private readonly boundPaneForSession: AntigravityRuntimeAdapterDeps["boundPaneForSession"];
   private readonly listProcesses: typeof listNativeProcessesOrThrow;
   private readonly homeDir?: string;
@@ -87,6 +90,7 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
     this.agentsDir = deps.agentsDir;
     this.nodeExecutable = deps.nodeExecutable;
     this.resolveSeatIdentity = deps.resolveSeatIdentity;
+    this.resolveSeatIdentityBySession = deps.resolveSeatIdentityBySession;
     this.boundPaneForSession = deps.boundPaneForSession;
     this.listProcesses = deps.listProcesses ?? listNativeProcessesOrThrow;
     this.homeDir = deps.homeDir;
@@ -117,6 +121,17 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
 
   skillTargetPath(tmuxSession: string | null, effectiveId: string): string | null {
     if (!tmuxSession) return null;
+    const seatIdentity = this.resolveSeatIdentityBySession?.(tmuxSession) ?? null;
+    if (seatIdentity && this.openrigHome) {
+      const paths = resolveAntigravitySeatStoragePaths({
+        openrigHome: this.openrigHome,
+        stateRoot: this.launcher.stateRoot,
+        agentsDir: this.agentsDir,
+        seatIdentity,
+        sessionName: tmuxSession,
+      });
+      return nodePath.join(paths.skillsDir, effectiveId, "SKILL.md");
+    }
     return nodePath.join(this.launcher.paths(tmuxSession).skillsDir, effectiveId, "SKILL.md");
   }
 
@@ -199,12 +214,17 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
           }
         } else if (hint === "skill_install" && paths) {
           const targetDir = nodePath.join(paths.skillsDir, nodePath.basename(nodePath.dirname(file.absolutePath)));
-          this.fs.mkdirp(targetDir);
-          this.fs.writeFile(nodePath.join(targetDir, nodePath.basename(file.path)), content);
+          const targetFile = nodePath.join(targetDir, nodePath.basename(file.path));
+          writeSafeAntigravitySeatFile(paths.seatRoot, targetFile, content, this.fs, {
+            skillsRoot: paths.skillsDir,
+            seatSkillsRefused: binding.seatSkillsRefused,
+          });
           agentAssetsChanged = true;
         } else if (hint === "guidance_merge" && paths) {
           // Never write to repo root; always route to per-seat guidance.md with idempotent managed blocks + chunking.
-          const merged = mergeAntigravityGuidanceBlock(this.fs, paths.guidancePath, file.path, content);
+          const merged = mergeAntigravityGuidanceBlock(this.fs, paths.guidancePath, file.path, content, {
+            seatRoot: paths.seatRoot,
+          });
           warnings.push(...merged.warnings);
           if (merged.ok) agentAssetsChanged = true;
         }
@@ -300,11 +320,16 @@ export class AntigravityRuntimeAdapter implements RuntimeAdapter {
       effectivePermissionMode = mapped.permissionMode;
     }
 
-    const compiledPermissions = compileAntigravitySettingsPermissions({
-      openrigHome: this.openrigHome,
-      seatRules,
-      homeDir: this.homeDir,
-    });
+    let compiledPermissions: ReturnType<typeof compileAntigravitySettingsPermissions>;
+    try {
+      compiledPermissions = compileAntigravitySettingsPermissions({
+        openrigHome: this.openrigHome,
+        seatRules,
+        homeDir: this.homeDir,
+      });
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
 
     // Always materialize per-seat hooks.json and --agent before launch so agy allocates
     // conversation_id before Turn 1 and isolates hooks/rules/skills/MCP per seat.

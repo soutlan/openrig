@@ -102,6 +102,14 @@ describe("rig skill loadout", () => {
     const cmd = skillCommand();
     await cmd.parseAsync(["node", "rig", "loadout", "--runtime", "terminal", "--cwd", project]);
     expect(process.exitCode).toBe(1);
-    expect(errors).toEqual(["invalid_runtime: --runtime must be claude-code, codex, omp-tui or antigravity"]);
+    expect(errors).toEqual(["invalid_runtime: --runtime must be claude-code, codex or omp-tui (for antigravity, use --seat <session|self>)"]);
+  });
+
+  it("refuses folder-mode antigravity loadout without --seat and writes nothing to the shared workspace", async () => {
+    await skillCommand().parseAsync(["node", "rig", "loadout", "--runtime", "antigravity", "--cwd", project, "--apply"]);
+    expect(process.exitCode).toBe(1);
+    expect(errors[0]).toContain("antigravity_seat_required");
+    expect(existsSync(join(project, ".agents", "skills"))).toBe(false);
+    expect(existsSync(join(project, ".openrig", "skill-loadouts", "antigravity.json"))).toBe(false);
   });
 });

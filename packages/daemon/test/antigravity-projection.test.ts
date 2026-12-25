@@ -10,9 +10,11 @@ import {
   ANTIGRAVITY_RULE_MAX_BYTES,
   antigravityAgentName,
   assertValidAntigravityHooksManifest,
+  defaultAntigravityProjectionFsOps,
   listAntigravityGuidanceFiles,
   materializeAntigravityHooksJson,
   mergeAntigravityGuidanceBlock,
+  projectAntigravitySeat,
   registerAntigravityAgentsDir,
   renderAntigravityAgentMarkdown,
   resolveAntigravitySeatStoragePaths,
@@ -27,7 +29,8 @@ import { AntigravityRuntimeAdapter } from "../src/adapters/antigravity-runtime-a
 import { persistAntigravitySpecPermissions } from "../src/domain/antigravity-permissions.js";
 import { resolveNodeConfig } from "../src/domain/profile-resolver.js";
 import { resolveSeat, inspectSeatSkills, applySeatSkills } from "../src/domain/seat-skill-apply.js";
-import { seatSkillPaths, seatSkillPathsForNode } from "../src/domain/seat-skill-storage.js";
+import { seatSkillLocation, seatSkillPaths, seatSkillPathsForNode } from "../src/domain/seat-skill-storage.js";
+import { reconcileSkillLoadout } from "../src/domain/skill-catalog.js";
 import { discoverSkillsForRuntime } from "../src/domain/skill-discovery.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
@@ -102,15 +105,17 @@ describe("Antigravity per-seat --agent projection, guidance, hooks, and Shared-C
       expect(ANTIGRAVITY_CORE_TOOLS).not.toContain(banned);
     }
 
+    const expectedLeadAgent = antigravityAgentName({ rig: "demo-rig", seat: "core.lead" });
     const md = renderAntigravityAgentMarkdown({
-      agentName: antigravityAgentName({ rig: "demo-rig", seat: "core.lead" }),
+      agentName: expectedLeadAgent,
       inheritMcp: true,
       hooksPaths: [path.join(openrigHome, "state/seats/rig1/core.lead/antigravity/hooks.json")],
       rulesPaths: [path.join(openrigHome, "state/seats/rig1/core.lead/antigravity/guidance.md")],
       skillsPaths: [path.join(openrigHome, "state/seats/rig1/core.lead/antigravity/skills/review")],
     });
     const { frontmatter } = parseFrontmatter(md);
-    expect(frontmatter.name).toBe("openrig-demo-rig-core-lead");
+    expect(frontmatter.name).toBe(expectedLeadAgent);
+    expect(frontmatter.name).toMatch(/^openrig-demo-rig-core-lead-[0-9a-f]{8}$/);
     expect(frontmatter.mainAgent).toBe(true);
     expect(frontmatter.subagent).toBe(false);
     expect(frontmatter.inheritMcp).toBe(true);
@@ -530,8 +535,9 @@ describe("Antigravity per-seat --agent projection, guidance, hooks, and Shared-C
     const builderLaunch = await adapter.launchHarness(builderBinding, { name: "builder@shared-demo" });
     expect(leadLaunch.ok).toBe(true);
     expect(builderLaunch.ok).toBe(true);
-    expect(launchedCommands[0]).toContain("'--agent' 'openrig-shared-demo-core-lead'");
-    expect(launchedCommands[1]).toContain("'--agent' 'openrig-shared-demo-core-builder'");
+    expect(launchedCommands[0]).toContain(`'--agent' '${leadPaths.agentName}'`);
+    expect(launchedCommands[1]).toContain(`'--agent' '${builderPaths.agentName}'`);
+    expect(leadPaths.agentName).not.toBe(builderPaths.agentName);
 
     const leadAgent = parseFrontmatter(fs.readFileSync(leadPaths.agentFilePath, "utf-8")).frontmatter;
     const builderAgent = parseFrontmatter(fs.readFileSync(builderPaths.agentFilePath, "utf-8")).frontmatter;
@@ -655,5 +661,278 @@ describe("Antigravity per-seat --agent projection, guidance, hooks, and Shared-C
       else process.env.OPENRIG_HOME = prevOpenrigHome;
       db.close();
     }
+  });
+
+  it("assigns collision-resistant --agent names to distinct seats whose normalized slugs match", () => {
+    const singleDash = antigravityAgentName({ rigId: "r1", rig: "demo", seat: "core.data-api" });
+    const doubleDash = antigravityAgentName({ rigId: "r1", rig: "demo", seat: "core.data--api" });
+    expect(singleDash).not.toBe(doubleDash);
+
+    const crossA = antigravityAgentName({ rig: "demo", seat: "core-lead" });
+    const crossB = antigravityAgentName({ rig: "demo-core", seat: "lead" });
+    expect(crossA).not.toBe(crossB);
+
+    const p1 = resolveAntigravitySeatStoragePaths({
+      openrigHome,
+      seatIdentity: { rigId: "r1", rigName: "demo", logicalId: "core.data-api" },
+      sessionName: "data-api@demo",
+    });
+    const p2 = resolveAntigravitySeatStoragePaths({
+      openrigHome,
+      seatIdentity: { rigId: "r1", rigName: "demo", logicalId: "core.data--api" },
+      sessionName: "data--api@demo",
+    });
+    expect(p1.agentFilePath).not.toBe(p2.agentFilePath);
+  });
+
+  it("refuses symlink escapes outside seat storage for guidance, skills, and startup delivery", async () => {
+    const repoAgents = path.join(sharedRepo, "AGENTS.md");
+    fs.writeFileSync(repoAgents, "# Original repo AGENTS.md\n", "utf-8");
+
+    const paths = resolveAntigravitySeatStoragePaths({
+      openrigHome,
+      seatIdentity: { rigId: "r1", rigName: "demo", logicalId: "core.lead" },
+      sessionName: "lead@demo",
+    });
+    fs.mkdirSync(paths.skillsDir, { recursive: true });
+
+    // Symlink guidance.md -> repo AGENTS.md
+    fs.symlinkSync(repoAgents, paths.guidancePath);
+    const srcGuidance = path.join(tmpDir, "src-guidance.md");
+    fs.writeFileSync(srcGuidance, "Should never escape to repo AGENTS.md\n", "utf-8");
+
+    const plan: ProjectionPlan = {
+      runtime: "antigravity",
+      cwd: sharedRepo,
+      entries: [
+        { effectiveId: "lead.md", category: "guidance", absolutePath: srcGuidance, classification: "safe_projection", sourceHash: "h1" },
+      ],
+      startup: { files: [], actions: [] },
+      conflicts: [],
+      noOps: [],
+      diagnostics: [],
+    };
+    const binding: NodeBinding = {
+      id: "b1", nodeId: "n1", attachmentType: "tmux", tmuxSession: "lead@demo",
+      tmuxWindow: null, tmuxPane: "%1", cmuxWorkspace: null, cmuxSurface: null,
+      updatedAt: "", cwd: sharedRepo, seatSkillsRoot: paths.skillsDir,
+    };
+
+    const proj = projectAntigravitySeat({
+      plan,
+      binding,
+      paths,
+      inheritMcp: true,
+      homeDir,
+      fsOps: defaultAntigravityProjectionFsOps(),
+    });
+    expect(proj.failed).toHaveLength(1);
+    expect(proj.failed[0]?.error).toContain("not inside this seat's storage");
+    expect(fs.readFileSync(repoAgents, "utf-8")).toBe("# Original repo AGENTS.md\n");
+
+    // Symlink skill directory -> external folder outside seat storage must also fail closed.
+    const externalDir = path.join(sharedRepo, "outside-skill");
+    fs.mkdirSync(externalDir, { recursive: true });
+    fs.writeFileSync(path.join(externalDir, "SKILL.md"), "# Operator file\n", "utf-8");
+    fs.symlinkSync(externalDir, path.join(paths.skillsDir, "escaped-skill"));
+
+    const srcSkillDir = path.join(tmpDir, "src-escaped-skill");
+    fs.mkdirSync(srcSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(srcSkillDir, "SKILL.md"), "# Overwrite attempt\n", "utf-8");
+
+    const skillProj = projectAntigravitySeat({
+      plan: {
+        runtime: "antigravity",
+        cwd: sharedRepo,
+        entries: [
+          { effectiveId: "escaped-skill", category: "skill", absolutePath: srcSkillDir, classification: "safe_projection", sourceHash: "h2" },
+        ],
+        startup: { files: [], actions: [] },
+        conflicts: [],
+        noOps: [],
+        diagnostics: [],
+      },
+      binding,
+      paths,
+      inheritMcp: true,
+      homeDir,
+      fsOps: defaultAntigravityProjectionFsOps(),
+    });
+    expect(skillProj.failed).toHaveLength(1);
+    expect(fs.readFileSync(path.join(externalDir, "SKILL.md"), "utf-8")).toBe("# Operator file\n");
+
+    // Startup delivery (skill_install & guidance_merge) also refuses symlink escapes.
+    const tmux = {
+      hasSession: vi.fn(async () => true),
+      getPanePid: vi.fn(async () => 4000),
+      getPaneCommand: vi.fn(async () => "agy"),
+      sendShellCommand: vi.fn(async () => ({ ok: true as const })),
+      sendText: vi.fn(async () => ({ ok: true as const })),
+      sendKeys: vi.fn(async () => ({ ok: true as const })),
+      capturePaneContent: vi.fn(async () => ""),
+    } as unknown as TmuxAdapter;
+    const launcher = new AntigravitySeatLauncher({
+      tmux,
+      fsOps: defaultAntigravityProjectionFsOps(),
+      stateRoot: path.join(openrigHome, "state", "antigravity"),
+      openrigHome,
+      homeDir,
+      collectorScriptPath: "/opt/collector.cjs",
+      contextSidecarPath: () => path.join(tmpDir, "sidecar.json"),
+    });
+    const adapter = new AntigravityRuntimeAdapter({
+      tmux,
+      fsOps: defaultAntigravityProjectionFsOps(),
+      launcher,
+      openrigHome,
+      homeDir,
+      resolveSeatIdentity: () => ({ rigId: "r1", rigName: "demo", logicalId: "core.lead" }),
+    });
+    const delivery = await adapter.deliverStartup(
+      [
+        { path: "extra.md", absolutePath: srcGuidance, ownerRoot: tmpDir, deliveryHint: "guidance_merge", required: true, appliesOn: ["fresh_start"] },
+      ],
+      binding,
+    );
+    expect(delivery.failed).toHaveLength(1);
+    expect(fs.readFileSync(repoAgents, "utf-8")).toBe("# Original repo AGENTS.md\n");
+  });
+
+  it("preserves operator-owned shadowed plugin skills, resolves skillTargetPath to per-seat storage, refuses folder-mode loadout, and enumerates >100 guidance chunks", () => {
+    // 1. Folder-mode reconcileSkillLoadout without location refuses Antigravity writes.
+    const folderRefusal = reconcileSkillLoadout({
+      loadout: { catalogRoot: tmpDir, catalogRevision: null, entries: [] },
+      runtime: "antigravity",
+      cwd: sharedRepo,
+      apply: true,
+    });
+    expect(folderRefusal.ok).toBe(false);
+    expect(folderRefusal.errors[0]?.code).toBe("antigravity_seat_location_required");
+    expect(fs.existsSync(path.join(sharedRepo, ".agents", "skills"))).toBe(false);
+
+    // 2. Reconciler marks operator-owned skill as shadowed and subsequent plugin projection does NOT overwrite it.
+    const seatIdentity = { rigId: "r1", rigName: "demo", logicalId: "core.lead" };
+    const paths = resolveAntigravitySeatStoragePaths({
+      openrigHome,
+      seatIdentity,
+      sessionName: "lead@demo",
+    });
+    const operatorSkillDir = path.join(paths.skillsDir, "shared-tool");
+    fs.mkdirSync(operatorSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(operatorSkillDir, "SKILL.md"), "# Operator-owned skill bytes\n", "utf-8");
+
+    const pluginDir = path.join(tmpDir, "portable-plugin");
+    const pluginSkillDir = path.join(pluginDir, "skills", "shared-tool");
+    fs.mkdirSync(pluginSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginSkillDir, "SKILL.md"), "# Plugin skill bytes\n", "utf-8");
+
+    const seatStorage = seatSkillPaths({ rigId: "r1", logicalId: "core.lead", runtime: "antigravity" }, openrigHome);
+    const rec = reconcileSkillLoadout({
+      loadout: {
+        catalogRoot: tmpDir,
+        catalogRevision: null,
+        entries: [
+          {
+            id: "shared-tool",
+            sourceRoot: pluginDir,
+            sourceDir: pluginSkillDir,
+            revision: "plugin:portable-plugin@1",
+            digest: "a".repeat(64),
+            files: { "SKILL.md": "a".repeat(64) },
+            selectedBy: ["topology"],
+            pluginId: "portable-plugin",
+          },
+        ],
+      },
+      runtime: "antigravity",
+      cwd: sharedRepo,
+      apply: true,
+      location: seatSkillLocation(seatStorage, "antigravity"),
+    });
+    expect(rec.ok).toBe(true);
+    expect(rec.receipts[0]?.status).toBe("shadowed");
+
+    const binding: NodeBinding = {
+      id: "b1", nodeId: "n1", attachmentType: "tmux", tmuxSession: "lead@demo",
+      tmuxWindow: null, tmuxPane: "%1", cmuxWorkspace: null, cmuxSurface: null,
+      updatedAt: "", cwd: sharedRepo, seatSkillsRoot: paths.skillsDir,
+    };
+    projectAntigravitySeat({
+      plan: {
+        runtime: "antigravity",
+        cwd: sharedRepo,
+        entries: [
+          { effectiveId: "portable-plugin", category: "plugin", absolutePath: pluginDir, classification: "safe_projection", sourceHash: "hp", pluginType: "auto" },
+        ],
+        startup: { files: [], actions: [] },
+        conflicts: [],
+        noOps: [],
+        diagnostics: [],
+      },
+      binding,
+      paths,
+      inheritMcp: true,
+      homeDir,
+      fsOps: defaultAntigravityProjectionFsOps(),
+    });
+    expect(fs.readFileSync(path.join(operatorSkillDir, "SKILL.md"), "utf-8")).toBe("# Operator-owned skill bytes\n");
+
+    // Even without seatSkillsRoot (standalone mode), plugin projection must not overwrite existing skill.
+    projectAntigravitySeat({
+      plan: {
+        runtime: "antigravity",
+        cwd: sharedRepo,
+        entries: [
+          { effectiveId: "portable-plugin", category: "plugin", absolutePath: pluginDir, classification: "safe_projection", sourceHash: "hp", pluginType: "auto" },
+        ],
+        startup: { files: [], actions: [] },
+        conflicts: [],
+        noOps: [],
+        diagnostics: [],
+      },
+      binding: { ...binding, seatSkillsRoot: undefined },
+      paths,
+      inheritMcp: true,
+      homeDir,
+      fsOps: defaultAntigravityProjectionFsOps(),
+    });
+    expect(fs.readFileSync(path.join(operatorSkillDir, "SKILL.md"), "utf-8")).toBe("# Operator-owned skill bytes\n");
+
+    // 3. skillTargetPath resolves against the actual per-seat storage path when resolveSeatIdentityBySession is wired.
+    const tmux = {} as TmuxAdapter;
+    const launcher = new AntigravitySeatLauncher({
+      tmux,
+      fsOps: defaultAntigravityProjectionFsOps(),
+      stateRoot: path.join(openrigHome, "state", "antigravity"),
+      openrigHome,
+      homeDir,
+      collectorScriptPath: "/opt/collector.cjs",
+      contextSidecarPath: () => path.join(tmpDir, "sidecar.json"),
+    });
+    const adapter = new AntigravityRuntimeAdapter({
+      tmux,
+      fsOps: defaultAntigravityProjectionFsOps(),
+      launcher,
+      openrigHome,
+      homeDir,
+      resolveSeatIdentity: () => seatIdentity,
+      resolveSeatIdentityBySession: (s) => (s === "lead@demo" ? seatIdentity : null),
+    });
+    expect(adapter.skillTargetPath("lead@demo", "shared-tool")).toBe(
+      path.join(paths.skillsDir, "shared-tool", "SKILL.md"),
+    );
+
+    // 4. >100 guidance chunks are enumerated without truncation and cleaned up cleanly on shrink.
+    const chunkedPath = path.join(openrigHome, "state", "seats", "r1", "core.chunked", "antigravity", "guidance.md");
+    const manyParagraphs = Array.from({ length: 105 }, (_, i) => `Paragraph ${i + 1}: ${"x".repeat(220)}`).join("\n\n");
+    const big = mergeAntigravityGuidanceBlock(defaultAntigravityProjectionFsOps(), chunkedPath, "big.md", manyParagraphs, { maxBytes: 320 });
+    expect(big.ok).toBe(true);
+    expect(big.files.length).toBeGreaterThan(100);
+    expect(listAntigravityGuidanceFiles(chunkedPath)).toEqual(big.files);
+
+    const shrunk = mergeAntigravityGuidanceBlock(defaultAntigravityProjectionFsOps(), chunkedPath, "big.md", "Short guidance.", { maxBytes: 320 });
+    expect(shrunk.ok).toBe(true);
+    expect(shrunk.files).toHaveLength(1);
+    expect(listAntigravityGuidanceFiles(chunkedPath)).toHaveLength(1);
   });
 });

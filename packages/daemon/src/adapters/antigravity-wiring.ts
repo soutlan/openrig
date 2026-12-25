@@ -1,7 +1,6 @@
 // Single composition entrypoint for Antigravity runtime wiring in startup.ts.
 // Keeps startup.ts limited to a thin delegation hook.
 
-import fs from "node:fs";
 import os from "node:os";
 import nodePath from "node:path";
 import type Database from "better-sqlite3";
@@ -13,11 +12,10 @@ import { contextUsageDirectory, telemetrySidecarPath } from "../domain/telemetry
 import {
   AntigravitySeatLauncher,
   observeAntigravityPaneStartedAt,
-  type AntigravityLaunchFsOps,
 } from "./antigravity-launch.js";
 import { AntigravityRuntimeAdapter } from "./antigravity-runtime-adapter.js";
 import { AntigravityResumeAdapter } from "./antigravity-resume.js";
-import type { AntigravitySeatIdentity } from "./antigravity-projection.js";
+import { defaultAntigravityProjectionFsOps, type AntigravitySeatIdentity } from "./antigravity-projection.js";
 
 export interface WireAntigravityRuntimeDeps {
   openrigHome: string;
@@ -52,32 +50,30 @@ function makeSeatIdentityResolver(db?: Pick<Database.Database, "prepare">): ((no
   };
 }
 
-export function wireAntigravityRuntime(deps: WireAntigravityRuntimeDeps): WiredAntigravityRuntime {
-  const fsOps: AntigravityLaunchFsOps & {
-    copyFile(source: string, destination: string): void;
-    listFiles(dir: string): string[];
-    removeFile(path: string): void;
-  } = {
-    readFile: (p: string) => fs.readFileSync(p, "utf-8"),
-    writeFile: (p: string, c: string) => fs.writeFileSync(p, c, "utf-8"),
-    exists: (p: string) => fs.existsSync(p),
-    mkdirp: (p: string) => fs.mkdirSync(p, { recursive: true }),
-    realpath: (p: string) => fs.realpathSync(p),
-    copyFile: (source: string, destination: string) => fs.copyFileSync(source, destination),
-    listFiles: (dir: string) =>
-      fs.readdirSync(dir, { recursive: true, withFileTypes: true })
-        .filter((entry) => !entry.isDirectory())
-        .map((entry) => nodePath.relative(dir, nodePath.join(entry.parentPath, entry.name))),
-    removeFile: (p: string) => {
-      try { fs.unlinkSync(p); } catch { /* ignore ENOENT */ }
-    },
+function makeSeatIdentityBySessionResolver(db?: Pick<Database.Database, "prepare">): ((sessionName: string) => AntigravitySeatIdentity | null) | undefined {
+  if (!db) return undefined;
+  return (sessionName: string) => {
+    try {
+      const row = db.prepare(
+        "SELECT n.rig_id AS rigId, n.logical_id AS logicalId, r.name AS rigName FROM sessions s JOIN nodes n ON n.id = s.node_id JOIN rigs r ON r.id = n.rig_id WHERE s.session_name = ? ORDER BY s.created_at DESC LIMIT 1",
+      ).get(sessionName) as { rigId?: string; logicalId?: string; rigName?: string } | undefined;
+      if (!row?.rigId || !row?.logicalId) return null;
+      return { rigId: row.rigId, logicalId: row.logicalId, rigName: row.rigName ?? null };
+    } catch {
+      return null;
+    }
   };
+}
+
+export function wireAntigravityRuntime(deps: WireAntigravityRuntimeDeps): WiredAntigravityRuntime {
+  const fsOps = defaultAntigravityProjectionFsOps();
 
   const collectorScriptPath = deps.collectorScriptPath
     ?? nodePath.resolve(import.meta.dirname, "../../assets/antigravity-statusline-context.cjs");
   const nodeExecutable = durableNodeExecutable();
   const homeDir = deps.homeDir ?? process.env.HOME ?? os.homedir();
   const resolveSeatIdentity = makeSeatIdentityResolver(deps.db);
+  const resolveSeatIdentityBySession = makeSeatIdentityBySessionResolver(deps.db);
 
   const launcher = new AntigravitySeatLauncher({
     tmux: deps.tmuxAdapter,
@@ -100,6 +96,7 @@ export function wireAntigravityRuntime(deps: WireAntigravityRuntimeDeps): WiredA
     openrigHome: deps.openrigHome,
     nodeExecutable,
     resolveSeatIdentity,
+    resolveSeatIdentityBySession,
     boundPaneForSession: deps.boundPaneForSession,
     homeDir,
   });
