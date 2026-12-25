@@ -383,7 +383,9 @@ CLI.
 
 Copy both and maintain them as your own.
 
-## An example: agy
+## An example: agy (legacy community preset)
+
+> **Built-in runtime available:** This OpenRig build ships first-class built-in Antigravity support (`runtime: antigravity`, launching `agy --no-server` with per-seat isolation, hooks, status-line telemetry, permissions, and managed compaction — see [Antigravity (`runtime: antigravity`)](rig-spec.md#antigravity-runtime-antigravity)). Do **not** use the legacy `agy.yaml` / `agy-plain.yaml` community-harness presets below for normal Antigravity seats; they remain documented only for historical reference and API-key `agy acp` setups.
 
 [`community-harness-examples/agy/`](community-harness-examples/agy/) has two presets for the Antigravity CLI (`agy`).
 Neither is a Google-supported integration.

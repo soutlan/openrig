@@ -134,4 +134,7 @@ use the applicable lifecycle help for an authorized agent-driven operation.
 Probe `claude auth status` or `codex login status` when a team needs that
 provider, not at startup — the daemon already picked the variant at boot,
 but if either flips mid-session, surface to the user before attempting an
-op that needs the dead runtime.
+op that needs the dead runtime. When a project team uses built-in
+`runtime: antigravity`, verify `agy` is on `PATH` (`agy --version`) and
+signed in via the operator's `$HOME` OAuth state (`agy login`) before
+launching; Antigravity cannot host the kernel rig itself.

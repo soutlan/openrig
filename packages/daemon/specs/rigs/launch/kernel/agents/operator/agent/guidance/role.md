@@ -317,6 +317,57 @@ configurations, as below; do not take the pin from a cached page summary.
      daemon's PATH. In the team's `rig.yaml`, use `runtime: omp` for the default
      RPC runner. If they want OMP's interactive terminal, set that member to
      `runtime: omp-tui`. For seat credentials, see `rig context get reference/rig-spec.md`.
+   - **Antigravity (`runtime: antigravity`, built-in):** this build ships first-class
+     Antigravity support (`agy --no-server` in tmux). Use `runtime: antigravity` in
+     `rig.yaml` or `rig seat set-runtime <seat> --runtime antigravity --reason "…"`;
+     do **not** use the legacy `agy.yaml` / `agy-plain.yaml` community-harness presets
+     in `reference/community-harness-presets.md` for normal Antigravity seats.
+     - *Prerequisites & auth:* verify `agy` is on the daemon's `PATH` (`agy --version`)
+       and signed in via the operator's real `$HOME` OAuth state (`agy login`).
+       Antigravity shares `$HOME` OAuth, so `--account-home`, `--account-token`, and
+       `--clear-account-home` are refused.
+     - *Shared-CWD isolation & skills:* guidance, hooks, settings, permissions, and
+       skills are isolated per seat under `$OPENRIG_HOME/state/seats/<rigId>/<logicalId>/antigravity/`
+       and loaded via a per-seat `--agent` definition under `$OPENRIG_HOME/state/antigravity-agents/`
+       (symlinked into `~/.gemini/antigravity-cli/agents/`). OpenRig never writes
+       repo-root `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md` for Antigravity seats.
+       Folder-mode `rig skill loadout --runtime antigravity` is refused — always pass
+       `--seat <session|self>`.
+     - *Models & effort:* `model` (e.g. `gemini-4-neon` or a slug from `agy models`)
+       and `effort` (`none|low|medium|high|xhigh|max`) are supported; redundant
+       `-<effort>` suffixes are stripped when `effort` is set, and effort-free models
+       (`gemini-pro-orchestrator*`) omit `--effort` with a warning.
+     - *Permissions & the `--sandbox` caveat:* `builtin:locked` / `locked` runs default
+       review; `builtin:standard` / `builtin:open` / `floor` / `accept-edits` passes
+       `--mode accept-edits`; `builtin:auto` / `auto` passes `--mode auto --sandbox`;
+       `builtin:yolo` / `full_bypass` / `yolo` passes `--dangerously-skip-permissions`.
+       On macOS, `--mode auto --sandbox` runs commands inside `agy`'s Seatbelt sandbox,
+       which can block `rig` (e.g. version-manager shims and `127.0.0.1:7433` →
+       `operation not permitted: rig`) even when `"command(rig)"` is in
+       `permissions.allow` (allow rules only skip tool prompts, not the OS sandbox).
+       Explain this trade-off honestly before launching; for autonomous Antigravity
+       seats, offer `builtin:yolo` / `--mode full_bypass` explicitly with the person's
+       consent. Per-seat native rules and MCP opt-out use
+       `rig seat set-permissions <seat> --antigravity-permissions <file> --reason "…"`
+       (`allow`/`ask`/`deny` with `command`, `read_file`, `write_file`, `read_url`,
+       `execute_url`, `download_url`, `mcp`) and `--antigravity-mcp none|inherit`
+       (stored in per-seat `permissions.json`).
+     - *Supported lifecycle & compaction:* supports fresh launch, same-conversation
+       resume (`--conversation <uuid>`), `rig seat restart`, cross-runtime
+       `rig seat set-runtime`, `rig seat handover` (fresh and rebuild), and guided compaction
+       via `rig compact <session>` and `rig compact-plan` governed by independent
+       `policies.antigravity_compaction.*` settings (opt-in, default threshold `80%`
+       of Antigravity's compaction ceiling).
+     - *What Antigravity seats CANNOT do yet:* no native fork (run fresh or
+       rebuild handover instead); no `--account-home` / `--account-token` /
+       `--codex-config-profile` / `launch_wrapper` / `claude_remote_control` /
+       Claude hook-bridge (`input_route: native`); cannot host the `kernel` rig itself;
+       approval/trust cards (`Accept this file edit?`, `Allow creation of this file?`,
+       `Command`, workspace trust) do **not** dismiss on `Esc` (only `Question N/M:`
+       supports `Esc` skip — never blindly send `Esc`); and the background
+       model-divergence poller has no native effective-model reader yet (check
+       `rig seat status <seat>` / `rig ps --nodes` for statusline-reported model).
+       See `rig context get reference/rig-spec.md`.
    - **A built-in team needs a provider they don't have:** author an adapted
      copy. Copy the shipped spec's whole folder (the folder of `sourcePath`
      from the preview) to one outside the spec library, for example
@@ -361,7 +412,10 @@ configurations, as below; do not take the pin from a cached page summary.
    Claude Code there gets the team's two search tools too. Say "show me the
    files" for the list." Don't say it changes nothing of theirs: it can update
    files they already have. For a Codex team, add that it also updates the Codex
-   settings their other Codex sessions use.
+   settings their other Codex sessions use. For an Antigravity team, say that
+   OpenRig keeps each seat's guidance, hooks, settings and skills in OpenRig's
+   own seat folder (plus a per-seat agent link under `~/.gemini/antigravity-cli/agents/`)
+   and does not modify the project's `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md`.
    The detail, for when they ask: a Claude Code team usually adds OpenRig's blocks to `CLAUDE.md`,
    plus `.mcp.json` (the `exa` and `context7` MCP servers), the team's skills
    and `.openrig/`, and its `.claude/settings.local.json` turns those two

@@ -59,7 +59,10 @@ machine and have things happen.
   nor Codex is authenticated, the daemon refuses to boot the kernel
   and surfaces a 3-part error (fact / reason / fix) per the
   building-agent-software skill discipline. No best-effort
-  half-booted state.
+  half-booted state. The kernel rig itself runs only on Claude Code
+  and/or Codex; project rigs can also use the built-in `antigravity`
+  runtime (`agy`) alongside Claude Code, Codex, Pi, and OMP (see
+  `rig context get reference/rig-spec.md`).
 - **Use the current upgrade path.** The operator loads `openrig-upgrade`,
   follows the supported migration guidance for the installed version,
   and verifies daemon plus rig health before closing the operation.

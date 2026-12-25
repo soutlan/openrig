@@ -235,6 +235,38 @@ Current Claude settings documentation describes live reload of permission
 edits. Confirm the rule's source in `/permissions` and repeated harmless calls
 in the target conversation; do not claim prompt behavior from JSON validity.
 
+## Antigravity permission modes and rules
+
+Built-in Antigravity (`runtime: antigravity`) maps OpenRig policies and explicit
+seat modes onto native `agy` launch flags:
+
+| Policy / `--mode` | Native `agy` flags | Notes |
+| --- | --- | --- |
+| `builtin:locked` / `locked` | *(default review)* | Prompts before edits and commands |
+| `builtin:standard` / `builtin:open` / `floor` / `accept-edits` | `--mode accept-edits` | Auto-approves file edits; commands still governed by rules/prompts |
+| `builtin:auto` / `auto` | `--mode auto --sandbox` | Runs shell commands inside `agy`'s OS sandbox |
+| `builtin:yolo` / `full_bypass` / `yolo` | `--dangerously-skip-permissions` | Unsandboxed bypass; requires explicit user consent |
+
+- **Critical macOS `--sandbox` caveat:** in `--mode auto --sandbox`, `"command(rig)"`
+  in `permissions.allow` only skips tool-approval prompts; it does **not** poke
+  a hole in macOS Seatbelt. Calls to `rig` (especially through version-manager
+  shims such as `~/.asdf/shims/rig` and over `127.0.0.1:7433`) can fail with
+  `operation not permitted: rig` unless the agent bypasses the sandbox or the
+  seat runs with `--mode full_bypass` / `builtin:yolo`. Explain this clearly
+  before choosing between `auto` and `full_bypass`.
+- **Per-seat rules and MCP opt-out:** persist in
+  `$OPENRIG_HOME/state/seats/<rigId>/<logicalId>/antigravity/permissions.json`
+  (not SQLite `node_permission_selections`) via:
+  - `rig seat set-permissions <seat> --mode <locked|floor|accept-edits|auto|full_bypass|yolo|inherit> --reason "..."`
+  - `rig seat set-permissions <seat> --antigravity-permissions <file> --reason "..."`
+    (JSON with `allow`, `ask`, `deny` lists using `command(...)`, `read_file(...)`,
+    `write_file(...)`, `read_url(...)`, `execute_url(...)`, `download_url(...)`, `mcp(...)`)
+  - `rig seat set-permissions <seat> --antigravity-mcp <none|inherit> --reason "..."`
+- Changes apply at the next managed launch or `rig seat restart`; they
+  do not mutate a running `agy` process. Antigravity seats do not support
+  `--account-home`, `--account-token`, `--rules` (Claude-only), `--auto-mode`,
+  or `--codex-permissions` / `--codex-profile`.
+
 ## Existing policies and broader modes
 
 For a named policy, read its actual `permission_policy` spec and `source` marker.

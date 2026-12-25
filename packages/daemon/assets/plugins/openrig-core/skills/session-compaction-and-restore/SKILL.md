@@ -69,6 +69,15 @@ The outcomes above ride on three DISTINCT mechanisms; keep them separate:
    seat-isolated. The OpenRig-owned half.
 3. **Codex session continuity** — resume/rollout tokens (`codex resume <token>`),
    a separate path from the Claude mechanisms. Never conflate with Claude restore.
+4. **Antigravity guided compaction and resume** — independent policy under
+   `policies.antigravity_compaction.*` (opt-in `enabled: false`, default
+   `threshold_percent: 80` against Antigravity's compaction ceiling, e.g. 512k
+   on 1M models). Runs prep map → atomic map publish + daemon-written
+   restore-pending marker → bare `/compact` → `CHECKPOINT` confirmation in
+   `transcript_full.jsonl` / `conversations/<id>.db` paired with `Stop` hook →
+   idle-gated restore → post-restore audit. Same-conversation resume uses
+   `agy --conversation <uuid>`; native `fork` is **not** supported in v1 (use
+   `fresh` or `rebuild` handover).
 
 **Safety boundary (ties to `native-session-file-lab-boundary`):** no supported
 OpenRig path EDITS provider-owned native **session / auth / transcript** files to
@@ -106,11 +115,13 @@ doesn't compact an idle session on its own, so managed seats compact through Ope
 Managed compaction/restore is driven by five shipped verbs — pick per intent, and
 stay durable-substrate-first (the packet/artifacts are the truth; the CLI is the trigger):
 
-- **`rig compact <session>`** — guided managed compaction for ONE Claude seat
-  (prep → `/compact` → restore → audit). Non-Claude seats rejected. ~180s.
+- **`rig compact <session>`** — guided managed compaction for ONE Claude,
+  Antigravity, Codex, or Pi seat (for Claude and Antigravity: prep → `/compact`
+  → restore → audit; Antigravity uses `policies.antigravity_compaction.*`).
+  Other runtimes are rejected as `runtime_filter`. ~180s.
 - **`rig compact-plan`** — READ-ONLY triage; *does not compact*. Flags `--rig`,
-  `--refresh`, `--threshold-tokens`, `--threshold-percent`. (Codex seats flagged
-  `codex_not_managed_by_claude_compact_in_place`.)
+  `--refresh`, `--threshold-tokens`, `--threshold-percent`. Reports Claude,
+  Antigravity (against its compaction ceiling), and Codex eligibility.
 - **`rig restore-check`** — restore-readiness probe across running rigs; read-only;
   exit 0/1/2. Flags `--full`, `--ready`, `--rig`, `--no-queue`, `--no-hooks`.
 - **`rig restore-packet {write,read,validate}`** — the cross-runtime restore

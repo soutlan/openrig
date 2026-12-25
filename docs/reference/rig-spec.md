@@ -836,7 +836,7 @@ When switching into Pi with `--clear-account-home`, OpenRig restores the seat's 
 
 Pi account changes work with or without `launch_wrapper`. The wrapper receives the successor's managed Pi directory;
 it must preserve the selected credentials if you want OpenRig's account choice to apply.
-Use `rig seat set-runtime <seat> --runtime <runtime> --reason "Change provider"` with `pi`, `codex`, `claude-code`, `omp` or `omp-tui` for cross-runtime switches.
+Use `rig seat set-runtime <seat> --runtime <runtime> --reason "Change provider"` with `pi`, `codex`, `claude-code`, `omp`, `omp-tui` or `antigravity` for cross-runtime switches.
 Those resolve the target's settings afresh rather than keeping the source model or effort;
 see [runtime switching](getting-started.md#move-a-seat-to-the-other-runtime).
 
@@ -1464,7 +1464,7 @@ watchdogs:
 | `codex_config_profile` | string | no | — | Codex-only native profile passed as `-p <name>`; letters, numbers, `_`, `.`, `-`. Separate from the AgentSpec `profile`. With the normal launch mode, this replaces OpenRig's explicit workspace-write sandbox flag. A full-bypass policy instead emits danger-full-access and omits this profile argument. To keep the profile, put full access in the profile itself, or record a workspace-write or read-only `codex_permissions` envelope, which keeps it. |
 | `codex_permissions` | mapping | no | — | Codex-only sandbox and approval envelope, emitted as explicit flags on every managed launch and resume; see [per-member Codex permissions](#per-member-codex-permissions). |
 | `claude_token` | mapping | no | — | Claude-only `{ label, file }`: the seat's own subscription token file, by absolute path, used from its first launch; see "A seat's own subscription token" under [launch environment](#launch-environment). |
-| `runtime` | string | yes | — | Agent runtime. Current supported values: `claude-code`, `codex`, `pi`, `omp`, `omp-tui`, `terminal`, `stub`. `stub` is a deterministic test harness, not an agent: a Node runner in the seat's tmux pane goes through the normal launch, skill projection, startup-file and readiness path, follows `<cwd>/.openrig/stub/script.json` when present, and calls no model. See "What a stub can and cannot prove" in `docs/as-built/test-layers.md`. |
+| `runtime` | string | yes | — | Agent runtime. Current supported values: `claude-code`, `codex`, `pi`, `omp`, `omp-tui`, `antigravity`, `terminal`, `stub`. `stub` is a deterministic test harness, not an agent: a Node runner in the seat's tmux pane goes through the normal launch, skill projection, startup-file and readiness path, follows `<cwd>/.openrig/stub/script.json` when present, and calls no model. See "What a stub can and cannot prove" in `docs/as-built/test-layers.md`. |
 | `cwd` | string | yes | — | Working directory for the agent. `${project:<id>}/relative/path` (or `${project:<id>}` for its root) resolves against that named project in the workspace catalog, in any rig spec. A missing, ambiguous or malformed project reference reports a preflight error; register or correct the project, or supply `--cwd`. Bundles that carry the named project preview its destination and register it before launch ([member working directories in a carried project](rig-bundle.md#member-working-directories-in-a-carried-project)). A relative path resolves against the rig root (the directory containing the rig spec). If that path exists as written, it is used. Otherwise a leading `~` or `~/` expands to the home directory (`~user` does not) and `$VAR` / `${VAR}` expand from the daemon host's environment; a relative result still resolves against the rig root. A reference to an unset variable stays as written, so the cwd is that literal path and works only if it exists. Use `"."` for the rig root itself. Can be overridden at launch time with `rig up --cwd`. A cwd inside the OpenRig installation fails preflight unless `--cwd` is given. Editing this declaration does not update an existing seat; use [`rig seat set-cwd`](agent-startup-guide.md#change-an-existing-seats-working-directory) to save its future launch directory. |
 | `label` | string | no | — | Human-readable member name. Shown in UI when present. It's stored on the seat's node when the node is created, and the node list and detail (`GET /api/rigs/<id>/nodes`) carry the stored name as `label`, null when there's none. A tmux attach with `rig attach --display-name` replaces the stored name with that display name. |
 | `model` | string | no | — | Model override. Runtime-specific (e.g., `claude-opus-4-6` for Claude Code). |
@@ -2171,6 +2171,28 @@ report its selection before any provider has answered.
 for inspection, including before a compatible snapshot exists. Recorded
 identities describe the seat's registry entries. A captured resume choice is
 listed separately and requires a compatible snapshot.
+
+### Antigravity (`runtime: antigravity`)
+
+`runtime: antigravity` launches the Antigravity CLI (`agy --no-server`) in the seat's tmux pane as a built-in managed runtime. Prefer this built-in runtime over the legacy `agy.yaml` / `agy-plain.yaml` community-harness presets.
+
+- **Prerequisites and auth:** `agy` must be on the daemon's `PATH` and authenticated in the operator's real `$HOME` OAuth state (`agy login`). Because Antigravity shares `$HOME` OAuth, `--account-home`, `--account-token`, and `--clear-account-home` are refused on `antigravity` seats.
+- **Per-seat isolation (shared-CWD safe):** OpenRig stores each seat's `guidance.md`, `hooks.json`, `settings.json`, `permissions.json`, `skill-loadout.json`, and `skills/` under `$OPENRIG_HOME/state/seats/<rigId>/<logicalId>/antigravity/`, and materializes a deterministic `--agent` definition under `$OPENRIG_HOME/state/antigravity-agents/` (symlinked into `~/.gemini/antigravity-cli/agents/`). OpenRig never writes repo-root `CLAUDE.md`, `AGENTS.md`, or `GEMINI.md` for Antigravity seats. Folder-mode `rig skill loadout --runtime antigravity` is refused (`antigravity_seat_required`); pass `--seat <session|self>` instead.
+- **Models and effort:** `model` (for example `gemini-4-neon` or a catalog slug from `agy models`) and `effort` (`none`, `low`, `medium`, `high`, `xhigh`, `max`) are passed as `--model` / `--effort`. When an explicit `effort` is active, OpenRig strips any trailing `-<effort>` suffix from `model` to avoid an `agy` CLI conflict; effort-free models (`gemini-pro-orchestrator*`) omit `--effort` with a warning.
+- **Permission posture, native rules, and `--sandbox` caveat:**
+  - `builtin:locked` / `--mode locked` → default review (no bypass/auto flag).
+  - `builtin:standard` / `builtin:open` / `--mode floor` / `--mode accept-edits` → `--mode accept-edits`.
+  - `builtin:auto` / `--mode auto` → `--mode auto --sandbox`.
+  - `builtin:yolo` / `--mode full_bypass` / `--mode yolo` → `--dangerously-skip-permissions`.
+  - **macOS sandbox caveat:** `--mode auto --sandbox` runs shell commands inside `agy`'s Seatbelt sandbox. Adding `"command(rig)"` to `permissions.allow` only skips tool approval prompts; it does **not** exempt `rig` (or version-manager shims and `127.0.0.1:7433`) from the OS sandbox, so `rig` commands can fail with `operation not permitted: rig` unless the agent bypasses the sandbox or the seat uses `builtin:yolo` / `--mode full_bypass` (with explicit user consent).
+  - Native per-seat rules (`antigravity_permissions: { allow, ask, deny }`, using `command(...)`, `read_file(...)`, `write_file(...)`, `read_url(...)`, `execute_url(...)`, `download_url(...)`, `mcp(...)`) and MCP opt-out (`antigravity_mcp: none`) can be declared in `rig.yaml` or set via `rig seat set-permissions <seat> --antigravity-permissions <file> --reason "..."` and `--antigravity-mcp none|inherit`. Per-seat Antigravity selections persist in `$OPENRIG_HOME/state/seats/<rigId>/<logicalId>/antigravity/permissions.json`.
+- **Lifecycle, switching, handover, and compaction:** Supports fresh launch, same-conversation resume (`--conversation <uuid>`), `rig seat restart`, cross-runtime `rig seat set-runtime` (to and from `antigravity`), `rig seat handover` (fresh and rebuild), and guided compaction via `rig compact <session>` and `rig compact-plan` governed by independent `policies.antigravity_compaction.*` settings (opt-in `enabled: false`, default `threshold_percent: 80` against Antigravity's compaction ceiling).
+- **Known limitations (v1):**
+  - **No native fork:** `fork` is not supported; use `fresh` or `rebuild` handover.
+  - **No `launch_wrapper`, `account_home`, `claude_token`, `codex_config_profile`, `claude_remote_control`, or Claude hook-bridge (`input_route: native`).**
+  - **Cannot host the `kernel` rig:** kernel auto-boot remains Claude Code and/or Codex only.
+  - **Prompt dismissal:** approval and trust cards (`Accept this file edit?`, `Allow creation of this file?`, `Command`, workspace trust) do **not** dismiss on `Esc`; only `Question N/M:` supports `Esc` skip.
+  - **Model-divergence poller:** the background model-divergence poller does not yet have a native effective-model reader for `antigravity` (`UNCHECKED` after 10 polls); read statusline-reported model via `rig seat status <seat>` or `rig ps --nodes`.
 
 ### Terminal Nodes
 

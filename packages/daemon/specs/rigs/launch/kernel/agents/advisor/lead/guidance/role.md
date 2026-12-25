@@ -49,6 +49,26 @@ hand off.
 
 - `openrig-architect` skill is your reference for designing pods +
   edges + agent profiles for new rigs.
+- **Built-in Antigravity (`runtime: antigravity`):** project teams can use
+  Antigravity (`agy --no-server` in tmux) alongside Claude Code, Codex, Pi,
+  and OMP — do not propose the legacy `agy.yaml` / `agy-plain.yaml`
+  community-harness presets for normal teams. Keep its exact boundaries in
+  mind when advising:
+  - *Can do:* shared-CWD safe per-seat isolation (guidance, hooks, skills,
+    permissions under OpenRig seat state + per-seat `--agent`; never writes
+    repo-root `CLAUDE.md`/`AGENTS.md`/`GEMINI.md`), `model` + `effort`
+    pins, per-seat `antigravity_permissions` (`allow`/`ask`/`deny`) and
+    `antigravity_mcp: none`, same-conversation resume, `rig seat restart`,
+    cross-runtime `rig seat set-runtime`, `rig seat handover` (fresh/rebuild), and independent
+    guided compaction (`policies.antigravity_compaction.*`).
+  - *Cannot do / trade-offs:* no native `fork` (v1), no `--account-home` /
+    `--account-token` isolation (shares `$HOME` OAuth), no `launch_wrapper`,
+    no folder-mode `rig skill loadout --runtime antigravity` (must target
+    `--seat`), cannot run the `kernel` rig itself, and `builtin:auto`
+    (`--mode auto --sandbox`) runs inside `agy`'s OS sandbox where `rig`
+    commands can fail with `operation not permitted: rig` on macOS (discuss
+    `builtin:yolo` / `full_bypass` vs `accept-edits`/`auto` honestly).
+  - Full contract: `rig context get reference/rig-spec.md`.
 
 ## Surviving compaction
 

@@ -10,7 +10,7 @@
       "core/cross-host-rig-commands/SKILL.md": "2d6ff1521091da0c0dcd9ee39072cb52d896b49cbee626789cb6dcbf01f7d93a",
       "core/human-in-the-loop/SKILL.md": "14cf0c4a0dc89179121465d4b8d81d40406427351adcdc34f875097d1e6e9ab2",
       "core/messaging-the-human/SKILL.md": "ce13ec51de1f02cffe1dd8bcea8676c720f9364d8b9f546c024066d4ab08bfd0",
-      "core/openrig-architect/SKILL.md": "affa65df8087efca711e429e36e8756c711419dccc801d26d9e51a746b56391d",
+      "core/openrig-architect/SKILL.md": "98427815d752fd0dc3c33c56f7fbbbae40d20499230be8c130a3767fa7139c5e",
       "core/openrig-cmux/SKILL.md": "73a86eac45d68b16a38fc0a4438713c634d86061073dac96a4d9e656ea5d34dc",
       "core/openrig-herdr/SKILL.md": "ec9308a111e2f8fd22770a4eebb18791af989ce766d5b4ca104e7ed92034c041",
       "core/openrig-skills/SKILL.md": "381e39816f4d61e3af31f4600201adef654acd91678fdc5abb26abb942356d35",
@@ -68,7 +68,7 @@
     "plugin": {
       "agent-operated-software/SKILL.md": "ec910bf5f631d7f20872786a565a0437a446fa2d5fd8b52b685979978243a6a8",
       "agent-operated-workflows/SKILL.md": "24e54cbfa979999f523516112670618b2926ae5d42c7aa0846c94db214857ea5",
-      "applying-a-permission-policy/SKILL.md": "4851bf72e0eef93771f16935dcc5fb67ad3c4db9ff742fdb6fa961275545f0af",
+      "applying-a-permission-policy/SKILL.md": "a31fa4ffd9eb961ee770de8202bfe658fd73212c9cdd20fb3da6fd85a5a8b9de",
       "claude-compaction-restore/SKILL.md": "7cd924191dbb931d8ed7007cbbd1058e37adf06e50efed5687ea17527ae7863e",
       "claude-compaction-restore/reference/SKILL-v1.md": "6af2a889c9c38227fb186897c6e29185f81b215822070b469a6ceeb47734e133",
       "claude-compaction-restore/scripts/precompact-hook.mjs": "573efdec3085184045a419d771d83c60f86d42c101518c65d9504462ed36a43c",
@@ -119,7 +119,7 @@
       "seat-continuity-and-handover/references/apprentice-evidence-toolkit.md": "a50bd7a3107762dbb6accd5d2fb7e058b408b85b09067ac79a7a8af6212234fd",
       "seat-continuity-and-handover/references/apprentice-successor-seat-cutover.md": "0c865b76c9b0908373d3cf17439ef31b08e20a769c1cef1bea2403d963887840",
       "seat-continuity-and-handover/references/orchestrator-role.md": "2ddf05125e0bf22e2dc64cb328fcc4bd94fa62eb2fcfd21d75f21c488c72ecaa",
-      "session-compaction-and-restore/SKILL.md": "8d1eba64ad1ee8a42827b4b8c0ba7cf297865f4bd65bb21586e125ef9d96ec9c",
+      "session-compaction-and-restore/SKILL.md": "b3879eeea2a7ec0e075cccf9598524f0101d76e05fb8a988b31a4820609d8a2b",
       "software-for-agents/SKILL.md": "c36c6d3ae7484f477f1bd24e8ff72846f6dfbff685aef1e780f6011072a51ac7"
     },
     "spec": {
@@ -128,7 +128,7 @@
       "core/cross-host-rig-commands/SKILL.md": "2d6ff1521091da0c0dcd9ee39072cb52d896b49cbee626789cb6dcbf01f7d93a",
       "core/human-in-the-loop/SKILL.md": "14cf0c4a0dc89179121465d4b8d81d40406427351adcdc34f875097d1e6e9ab2",
       "core/messaging-the-human/SKILL.md": "ce13ec51de1f02cffe1dd8bcea8676c720f9364d8b9f546c024066d4ab08bfd0",
-      "core/openrig-architect/SKILL.md": "affa65df8087efca711e429e36e8756c711419dccc801d26d9e51a746b56391d",
+      "core/openrig-architect/SKILL.md": "98427815d752fd0dc3c33c56f7fbbbae40d20499230be8c130a3767fa7139c5e",
       "core/openrig-cmux/SKILL.md": "73a86eac45d68b16a38fc0a4438713c634d86061073dac96a4d9e656ea5d34dc",
       "core/openrig-herdr/SKILL.md": "ec9308a111e2f8fd22770a4eebb18791af989ce766d5b4ca104e7ed92034c041",
       "core/openrig-skills/SKILL.md": "381e39816f4d61e3af31f4600201adef654acd91678fdc5abb26abb942356d35",
