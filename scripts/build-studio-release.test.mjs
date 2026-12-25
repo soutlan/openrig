@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
-import { findPackage } from "./build-studio-release.mjs";
+import { buildStudioRelease, findPackage } from "./build-studio-release.mjs";
 
 const SCRIPT = fileURLToPath(new URL("./build-studio-release.mjs", import.meta.url));
 const skip = process.platform === "win32" && "the fixtures need executable modes and links";
@@ -252,12 +252,121 @@ test("the installed Studio SDK's own release code accepts the output", { skip },
   }
 });
 
-// The shipped inputs, not a fixture: Studio first shipped in 0.8.0, and 0.8.1, 0.8.2 and 0.8.3 are published too, so a later release keeps each
+// The shipped inputs, not a fixture: Studio first shipped in 0.8.0, and 0.8.1, 0.8.2, 0.8.3 and 0.8.4 are published too, so a later release keeps each
 // as a supported upgrade source. Without one the packaged SDK's planRelease refuses that workspace ("No supported upgrade edge from 0.8.0").
-test("the shipped release inputs keep the upgrade edges from 0.8.0, 0.8.1, 0.8.2 and 0.8.3, the published Studio releases", () => {
+test("the shipped release inputs keep the upgrade edges from 0.8.0 through 0.8.4 and prior custom fork builds", () => {
   const inputs = JSON.parse(fs.readFileSync(new URL("./studio-release-inputs.json", import.meta.url), "utf8"));
+  const cli = JSON.parse(fs.readFileSync(new URL("../packages/cli/package.json", import.meta.url), "utf8"));
   assert.ok(Array.isArray(inputs.release.upgradeFrom), "upgradeFrom is a list");
-  for (const from of ["0.8.0", "0.8.1", "0.8.2", "0.8.3"]) {
+  for (const from of ["0.8.0", "0.8.1", "0.8.2", "0.8.3", "0.8.4"]) {
     assert.ok(inputs.release.upgradeFrom.includes(from), `upgradeFrom ${JSON.stringify(inputs.release.upgradeFrom)} must name ${from}`);
   }
+  const forkMatch = /^(\d+\.\d+\.\d+)-myopenrig\.(\d+)$/.exec(cli.version);
+  if (forkMatch) {
+    const [, baseVersion, revStr] = forkMatch;
+    assert.ok(inputs.release.upgradeFrom.includes(baseVersion), `upgradeFrom must include base release ${baseVersion}`);
+    for (let n = 1; n < Number(revStr); n++) {
+      const prev = `${baseVersion}-myopenrig.${n}`;
+      assert.ok(inputs.release.upgradeFrom.includes(prev), `upgradeFrom must include prior fork release ${prev}`);
+    }
+  }
+});
+
+test("a stock 0.8.4 Studio workspace upgrades cleanly to the shipped release and rolls back to 0.8.4 preserving customer files", { skip }, async (t) => {
+  const cliDir = fileURLToPath(new URL("../packages/cli/", import.meta.url));
+  const realSdk = findPackage("@openrig/studio", cliDir);
+  const realApps = findPackage("@openrig/studio-apps", cliDir);
+  if (!realSdk || !realApps || !fs.existsSync(path.join(realSdk, "tools/studio-release.mjs"))) {
+    return t.skip("@openrig/studio and @openrig/studio-apps are not installed");
+  }
+  const root = fs.mkdtempSync(path.join(tmpdir(), "studio-upgrade-e2e-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const shippedInputsPath = fileURLToPath(new URL("./studio-release-inputs.json", import.meta.url));
+  const shippedInputs = JSON.parse(fs.readFileSync(shippedInputsPath, "utf8"));
+  const cliPackagePath = fileURLToPath(new URL("../packages/cli/package.json", import.meta.url));
+  const currentVersion = JSON.parse(fs.readFileSync(cliPackagePath, "utf8")).version;
+
+  const stockInputsPath = path.join(root, "stock-0.8.4-inputs.json");
+  fs.writeFileSync(stockInputsPath, JSON.stringify({
+    ...shippedInputs,
+    release: { ...shippedInputs.release, upgradeFrom: ["0.8.0", "0.8.1", "0.8.2", "0.8.3"] },
+  }, null, 2));
+
+  const stockReleaseDir = path.join(root, "release-0.8.4");
+  const currentReleaseDir = path.join(root, "release-current");
+  await buildStudioRelease({ out: stockReleaseDir, coreVersion: "0.8.4", inputs: stockInputsPath, cliPackage: cliPackagePath, log: () => {} });
+  await buildStudioRelease({ out: currentReleaseDir, coreVersion: currentVersion, inputs: shippedInputsPath, cliPackage: cliPackagePath, log: () => {} });
+
+  const runTool = (tool, args) => {
+    const res = spawnSync(process.execPath, [tool, ...args], { encoding: "utf8" });
+    return { status: res.status, json: JSON.parse(res.stdout), stderr: res.stderr };
+  };
+
+  const workspace = path.join(root, "workspace");
+  const initialConfig = path.join(root, "initial-studio.json");
+  fs.writeFileSync(initialConfig, JSON.stringify({
+    apps: ["files", "content", "terminal", "accounts"],
+    roots: { project: path.join(root, "project"), media: path.join(workspace, "data/media") },
+    customPreference: "keep-me",
+  }));
+
+  const stockTool = path.join(stockReleaseDir, "sdk/tools/studio-release.mjs");
+  const created = runTool(stockTool, ["create", "--workspace", workspace, "--release", path.join(stockReleaseDir, "release.json"), "--config", initialConfig]);
+  assert.equal(created.status, 0, created.stderr);
+  assert.equal(created.json.outcome, "done");
+  assert.equal(created.json.release, "0.8.4");
+
+  // Seed customer-owned state that must survive both upgrade and rollback.
+  const customerFile = path.join(workspace, "data/customer-note.txt");
+  fs.mkdirSync(path.dirname(customerFile), { recursive: true });
+  fs.writeFileSync(customerFile, "operator state\n");
+
+  const currentTool = path.join(currentReleaseDir, "sdk/tools/studio-release.mjs");
+  const planned = runTool(currentTool, [
+    "plan", "--workspace", workspace,
+    "--release", path.join(currentReleaseDir, "release.json"),
+    "--core-version", currentVersion,
+    "--keep-local",
+  ]);
+  assert.equal(planned.status, 0, JSON.stringify(planned.json));
+  assert.equal(planned.json.supported, true, JSON.stringify(planned.json.errors));
+  assert.equal(planned.json.current, "0.8.4");
+  assert.equal(planned.json.target, currentVersion);
+
+  const applied = runTool(currentTool, [
+    "apply", "--workspace", workspace,
+    "--release", path.join(currentReleaseDir, "release.json"),
+    "--core-version", currentVersion,
+    "--keep-local",
+  ]);
+  assert.equal(applied.status, 0, JSON.stringify(applied.json));
+  assert.equal(applied.json.outcome, "done");
+  assert.equal(applied.json.release, currentVersion);
+  assert.equal(fs.readFileSync(customerFile, "utf8"), "operator state\n");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(workspace, "studio.json"), "utf8")).customPreference, "keep-me");
+
+  // Verify the previous 0.8.4 generation is retained and rolls back cleanly (the exact edge Core uses on stock 0.8.4 rollback).
+  const installedAfterUpgrade = JSON.parse(fs.readFileSync(path.join(workspace, ".studio-release/installed.json"), "utf8"));
+  assert.equal(installedAfterUpgrade.release, currentVersion);
+  assert.equal(typeof installedAfterUpgrade.previous, "string");
+  assert.deepEqual(installedAfterUpgrade.migrations, []);
+
+  const installedTool = fs.realpathSync(path.join(workspace, ".studio-release/current/studioSdk/tools/studio-release.mjs"));
+  const rolledBack = runTool(installedTool, ["rollback", "--workspace", workspace]);
+  assert.equal(rolledBack.status, 0, JSON.stringify(rolledBack.json));
+  assert.equal(rolledBack.json.outcome, "done");
+  assert.equal(rolledBack.json.release, "0.8.4");
+
+  const stockPlanAfterRollback = runTool(stockTool, [
+    "plan", "--workspace", workspace,
+    "--release", path.join(stockReleaseDir, "release.json"),
+    "--core-version", "0.8.4",
+    "--keep-local",
+  ]);
+  assert.equal(stockPlanAfterRollback.status, 0, JSON.stringify(stockPlanAfterRollback.json));
+  assert.equal(stockPlanAfterRollback.json.supported, true);
+  assert.equal(stockPlanAfterRollback.json.current, "0.8.4");
+  assert.equal(fs.readFileSync(customerFile, "utf8"), "operator state\n");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(workspace, "studio.json"), "utf8")).customPreference, "keep-me");
 });
