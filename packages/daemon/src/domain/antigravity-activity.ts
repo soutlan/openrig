@@ -145,29 +145,43 @@ export function antigravityHookSupersedesSelfReport(
 /** The payloads of a seat's activity events, newest first. */
 type ActivityHistory = Pick<AgentActivityStore, "db">;
 
+/** How many of a seat's newest hook records a search for an open question reads at most. */
+const QUESTION_SEARCH_LIMIT = 2_000;
+
 /**
- * Permission prompts and `ask_question` are independent waits, but a hook record holds one state. When a permission
- * prompt clears over an `ask_question` nobody has answered, the question must be raised again: returns that hook, or null.
+ * What a recorded hook says about an `ask_question`: it was asked, or it is over (answered, or its turn ended or gave way
+ * to another one). Null for everything else: other tools and permission prompts run beside an open question.
  */
-export function antigravityElicitationAfterClear(
+function questionBoundary(rawEvent: string | null | undefined, rawSubtype: string | null | undefined): "asked" | "over" | null {
+  if (rawEvent === "Notification" && rawSubtype === "elicitation_dialog") return "asked";
+  if (rawEvent === "active" && rawSubtype === "ask_question") return "over";
+  return rawEvent === "Stop" || rawEvent === "UserPromptSubmit" || rawEvent === "SessionStart" || rawEvent === "SessionEnd" ? "over" : null;
+}
+
+/**
+ * `ask_question` is a wait of its own, but a hook record holds one state, so a later tool or a cleared permission prompt
+ * replaces it. When the hook just recorded leaves a question open that nobody has answered, the question must be raised
+ * again: returns that hook, or null. A confirmed permission prompt already holds the seat's attention.
+ */
+export function antigravityOpenQuestionAfter(
   store: ActivityHistory,
-  cleared: { nodeId: string; sessionName: string; generation: string | null; occurredAt: string },
+  recorded: { nodeId: string; sessionName: string; generation: string | null; occurredAt: string; rawEvent?: string | null; rawSubtype?: string | null },
 ): AntigravityHookEdge | null {
+  const { nodeId, sessionName, generation, occurredAt, rawEvent, rawSubtype } = recorded;
+  if (rawEvent === "PermissionPromptConfirmed" || questionBoundary(rawEvent, rawSubtype)) return null;
   const rows = store.db.prepare(
-    "SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT 32",
-  ).all(cleared.nodeId) as Array<{ payload: string }>;
+    "SELECT payload FROM events WHERE node_id = ? AND type = 'agent.activity' ORDER BY seq DESC LIMIT ?",
+  ).iterate(nodeId, QUESTION_SEARCH_LIMIT) as IterableIterator<{ payload: string }>;
+  let latest: "asked" | "over" | null = null;
   for (const row of rows) {
     const payload = JSON.parse(row.payload) as { sessionName?: string; activity?: AgentActivity };
-    const activity = payload.activity;
-    if (activity?.rawEvent === "PermissionPromptConfirmed" || activity?.rawEvent === "PermissionPromptCleared") continue;
-    const outstanding = payload.sessionName === cleared.sessionName
-      && (activity?.generation ?? null) === cleared.generation
-      && activity?.rawEvent === "Notification" && activity.rawSubtype === "elicitation_dialog";
-    return outstanding
-      ? { runtime: ANTIGRAVITY_RUNTIME, ...cleared, hookEvent: "Notification", subtype: "elicitation_dialog" }
-      : null;
+    if (payload.sessionName !== sessionName || (payload.activity?.generation ?? null) !== generation) continue;
+    latest = questionBoundary(payload.activity?.rawEvent, payload.activity?.rawSubtype);
+    if (latest) break;
   }
-  return null;
+  return latest === "asked"
+    ? { runtime: ANTIGRAVITY_RUNTIME, nodeId, sessionName, generation, occurredAt, hookEvent: "Notification", subtype: "elicitation_dialog" }
+    : null;
 }
 
 /** A hook OpenRig records for a seat because its relay was lost, published exactly as an ingested one is. */
@@ -393,7 +407,7 @@ function reconcileAntigravityPermissionEdge(input: {
       input.sampledMs > latestAt
     ) {
       input.publish({ ...edge, hookEvent: "PermissionPromptCleared", subtype: "statusline_reconciled" });
-      const question = antigravityElicitationAfterClear(input.activityStore, edge);
+      const question = antigravityOpenQuestionAfter(input.activityStore, { ...edge, rawEvent: "PermissionPromptCleared" });
       if (question) input.publish(question);
       return;
     }

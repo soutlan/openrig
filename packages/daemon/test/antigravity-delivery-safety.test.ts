@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
-import { inspectAntigravityOverrideTarget } from "../src/adapters/antigravity-pane-classifier.js";
+import { classifyAntigravityPaneActivity, inspectAntigravityOverrideTarget } from "../src/adapters/antigravity-pane-classifier.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
 import { SeatDeliveryGuard } from "../src/domain/seat-delivery-guard.js";
 import { SessionRegistry } from "../src/domain/session-registry.js";
 import { SessionTransport } from "../src/domain/session-transport.js";
-import { AGY_DRAFT_SCREEN, AGY_FILE_EDIT_CARD, AGY_IDLE_SCREEN, AGY_QUESTION_CARD, agyPane, agyScreen } from "./helpers/antigravity-seat.js";
+import { AGY_DRAFT_SCREEN, AGY_FILE_EDIT_CARD, AGY_IDLE_SCREEN, AGY_QUESTION_CARD, agyPane, agyQuotedCardDraft, agyScreen } from "./helpers/antigravity-seat.js";
 import { createAllMigrationsTestDb } from "./helpers/test-db-template.js";
 
 const SEAT = "lead@demo";
@@ -23,6 +24,7 @@ describe("Antigravity delivery never types into a draft or a card", () => {
   let keys: string[][];
   let transport: SessionTransport;
   let deliverDrafts: boolean;
+  let processes: () => NativeProcessRow[];
 
   beforeEach(() => {
     db = createAllMigrationsTestDb();
@@ -42,13 +44,14 @@ describe("Antigravity delivery never types into a draft or a card", () => {
     pasted = [];
     keys = [];
     deliverDrafts = false;
+    processes = () => agyPane("2026-12-25T10:00:00.000Z");
     const target = { nodeId, session: SEAT, pane: "%1", occupant: "gen-1" };
     transport = new SessionTransport({
       db, rigRepo, sessionRegistry: registry, eventBus, agentActivityStore: store,
       sleep: async () => {},
       waitForIdlePollMs: 5,
       deliverOverDraft: () => deliverDrafts,
-      listProcesses: async () => agyPane("2026-12-25T10:00:00.000Z"),
+      listProcesses: async () => processes(),
       tmuxAdapter: {
         deliveryGuard: new SeatDeliveryGuard(db, (name) => name === SEAT || name === nodeId ? target : null),
         hasSession: async () => true,
@@ -63,7 +66,7 @@ describe("Antigravity delivery never types into a draft or a card", () => {
         capturePaneScreen: async () => screen,
         captureComposerSnapshot: async () => {
           const shown = atPaste ?? screen;
-          return shown === null ? null : { screen: shown, cursor: { x: 2, y: Math.min(2, shown.split("\n").length - 1), width: 80, height: 24 }, inMode: false };
+          return shown === null ? null : { screen: shown, cursor: { x: 2, y: Math.min(2, shown.split("\n").length - 1), width: 80, height: 40 }, inMode: false };
         },
         sendText: async (_t: string, text: string, _before?: () => void, opts?: { beforePaste?: () => Promise<void> }) => {
           await opts?.beforePaste?.();
@@ -120,6 +123,64 @@ describe("Antigravity delivery never types into a draft or a card", () => {
     });
   });
 
+  describe("P1-2: a draft that quotes an approval card in its own body", () => {
+    const COMMAND_CARD = ["Command", "Requesting permission for:", "  npm test", "1. Allow once", "2. Deny", "↑/↓ Navigate · tab Amend"].join("\n");
+    const RULED_CARD = ["─────────────", AGY_FILE_EDIT_CARD, "─────────────"].join("\n");
+    const LONG_CARD = [...Array.from({ length: 18 }, (_, i) => `context line ${i}`), AGY_FILE_EDIT_CARD].join("\n");
+    it.each([
+      ["file edit", agyQuotedCardDraft(AGY_FILE_EDIT_CARD)],
+      ["command", agyQuotedCardDraft(COMMAND_CARD)],
+      ["question", agyQuotedCardDraft(AGY_QUESTION_CARD)],
+      ["ruled", agyQuotedCardDraft(RULED_CARD)],
+      ["long", agyQuotedCardDraft(LONG_CARD)],
+      ["unindented", agyScreen(`why this?\n${AGY_FILE_EDIT_CARD}`)],
+    ])("is a draft, so an override refuses (%s)", async (_name, shown) => {
+      expect(classifyAntigravityPaneActivity(shown)).toMatchObject({ state: "attention", reason: "prompt_draft" });
+      const lastRow = shown.split("\n").length - 3;
+      for (const y of [2, lastRow]) {
+        const composerSnapshot = { screen: shown, cursor: { x: 6, y, width: 80, height: 40 }, inMode: false };
+        expect(classifyAntigravityPaneActivity(shown, { composerSnapshot })).toMatchObject({ state: "attention", reason: "prompt_draft" });
+        expect(inspectAntigravityOverrideTarget(composerSnapshot)).toMatchObject({ target: "composer", input: { state: "text" } });
+      }
+      screen = shown;
+      expect(await transport.send(SEAT, "1", STEER)).toMatchObject({ ok: false, reason: "override_input_present" });
+      hook("Stop", { fullyIdle: true });
+      expect(await transport.send(SEAT, "1", STEER)).toMatchObject({ ok: false, reason: "override_input_present" });
+      expect(await transport.send(SEAT, "queue wake")).toMatchObject({ ok: false, reason: "target_needs_input" });
+      untouched();
+    });
+
+    it("types nothing where the screen can't tell a draft from a menu", () => {
+      const at = (shown: string, y: number) => inspectAntigravityOverrideTarget({ screen: shown, cursor: { x: 2, y, width: 80, height: 24 }, inMode: false });
+      const unknown = { target: "composer", input: { state: "unknown" } };
+      expect(at(agyQuotedCardDraft(AGY_FILE_EDIT_CARD), 0)).toMatchObject(unknown);
+      expect(at(`> why this?\n${AGY_FILE_EDIT_CARD}\naccept-edits · ctx 8%`, 3)).toMatchObject(unknown);
+    });
+
+    it("still reads a live card between rules as a menu", () => {
+      const rule = "─".repeat(40);
+      const live = ["> an earlier message", "", rule, AGY_FILE_EDIT_CARD, rule, "accept-edits · ctx 8%"].join("\n");
+      expect(classifyAntigravityPaneActivity(live)).toMatchObject({ state: "attention", reason: "permission_prompt" });
+      expect(inspectAntigravityOverrideTarget({ screen: live, cursor: { x: 0, y: 4, width: 80, height: 24 }, inMode: false })).toMatchObject({ target: "menu" });
+    });
+  });
+
+  describe("P1-4: the process that would read the input", () => {
+    it.each([
+      ["suspended", () => agyPane("2026-12-25T10:00:00.000Z", { state: "T" })],
+      ["in an unknown run state", () => agyPane("2026-12-25T10:00:00.000Z", { state: "?" })],
+      ["in the background", () => agyPane("2026-12-25T10:00:00.000Z", { foreground: false })],
+      ["unlisted", () => []],
+    ])("refuses an agy that is %s though tmux names agy as the foreground command", async (_name, rows) => {
+      hook("Stop", { fullyIdle: true });
+      processes = rows;
+      for (const opts of [undefined, { waitForIdleMs: 20 }, STEER]) {
+        expect(await transport.send(SEAT, "queue wake", opts)).toMatchObject({ ok: false, sent: false, reason: "target_runtime_unverified" });
+      }
+      untouched();
+    });
+  });
+
   describe("P1-3: an automated send after a fresh Stop hook", () => {
     it.each([
       ["file edit approval", AGY_FILE_EDIT_CARD, "permission_prompt"],
@@ -135,10 +196,18 @@ describe("Antigravity delivery never types into a draft or a card", () => {
       untouched();
     });
 
-    it("doesn't let the idle hook vouch for a pane that couldn't be captured", async () => {
-      hook("Stop", { fullyIdle: true });
-      screen = null;
-      expect(await transport.send(SEAT, "queue wake", { waitForIdleMs: 20 })).toMatchObject({ ok: false, sent: false });
+    it.each([
+      ["no hook", null],
+      ["an idle hook", "Stop"],
+      ["a running hook", "PreInvocation"],
+    ])("types nothing into a pane that couldn't be captured, idle-gated or not, whatever %s says", async (_name, event) => {
+      if (event) hook(event, { fullyIdle: true });
+      for (const unread of [null, "\n\n"]) {
+        screen = unread;
+        for (const opts of [undefined, { verify: true }, { force: true }, { waitForIdleMs: 20 }]) {
+          expect(await transport.send(SEAT, "queue wake", opts)).toMatchObject({ ok: false, sent: false, reason: "target_activity_unknown" });
+        }
+      }
       untouched();
     });
 

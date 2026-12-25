@@ -221,6 +221,13 @@ function isAntigravityFooterLine(line: string): boolean {
   return AGY_FOOTER_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
+/** A row that opens with the prompt glyph and isn't a menu's highlighted choice. */
+function isComposerPromptLine(line: string): boolean {
+  return AGY_PROMPT_GLYPH_RE.test(line.trimStart()) && !AGY_NUMBERED_CHOICE_RE.test(line.trim());
+}
+
+type CursorPosition = { x: number; y: number };
+
 interface LocatedComposer {
   firstRow: number;
   lastRow: number;
@@ -283,12 +290,16 @@ function locateAntigravityComposer(plainLines: readonly string[]): LocatedCompos
 
   if (closeRow > 0) {
     let openRow = -1;
-    for (let i = closeRow - 1; i >= Math.max(0, closeRow - 16); i--) {
+    const indentOf = (line: string) => line.length - line.trimStart().length;
+    for (let i = closeRow - 1; i >= 0; i--) {
       const trimmed = plainLines[i]!.trim();
-      if (boxed ? AGY_BOX_TOP_RE.test(trimmed) : AGY_RULE_RE.test(trimmed)) {
-        openRow = i;
-        break;
-      }
+      if (!(boxed ? AGY_BOX_TOP_RE.test(trimmed) : AGY_RULE_RE.test(trimmed))) continue;
+      openRow = i;
+      if (boxed || isComposerPromptLine(plainLines[i + 1]!)) break;
+      // Not the frame's top. A rule indented past the closing one, or of another width, is text inside a draft: the top
+      // is further up. Any other rule bounds something that isn't a composer.
+      const close = plainLines[closeRow]!;
+      if (indentOf(plainLines[i]!) <= indentOf(close) && (/\s/.test(trimmed) || trimmed.length === close.trim().length)) break;
     }
     if (openRow >= 0 && openRow + 1 < closeRow) {
       const firstLine = plainLines[openRow + 1]!;
@@ -377,15 +388,19 @@ function locateAntigravityComposer(plainLines: readonly string[]): LocatedCompos
 
 /**
  * Detect a live interactive `agy` prompt card (approval, question, workspace trust, or login gate).
- * Ignores card text that is quoted in scrollback strictly above a complete active composer.
+ * Ignores card text that is quoted in scrollback strictly above a complete active composer, and card text a draft holds:
+ * what is typed inside a framed composer is never a menu, unless the cursor is known to be somewhere else.
  */
-export function detectAntigravityPromptCard(paneContent: string): AntigravityPromptCard | null {
-  const plainLines = stripAntigravityAnsi(paneContent).replace(/\r\n/g, "\n").split("\n");
+export function detectAntigravityPromptCard(paneContent: string, cursor?: CursorPosition | null): AntigravityPromptCard | null {
+  const screenLines = stripAntigravityAnsi(paneContent).replace(/\r\n/g, "\n").split("\n");
+  const composer = locateAntigravityComposer(screenLines);
+  const draft = composer?.framed && !composer.emptyOrPlaceholder && (!cursor || (cursor.y >= composer.firstRow && cursor.y <= composer.lastRow))
+    ? composer : null;
+  const plainLines = draft ? screenLines.map((line, row) => row >= draft.firstRow && row <= draft.lastRow ? "" : line) : screenLines;
   let bottom = plainLines.length - 1;
   while (bottom >= 0 && plainLines[bottom]!.trim() === "") bottom--;
   if (bottom < 0) return null;
 
-  const composer = locateAntigravityComposer(plainLines);
   // Scan the bottom 24 lines so tall cards with diffs/commands + status footer remain in view.
   const scanStart = Math.max(0, bottom - 23);
   const windowLines = plainLines.slice(scanStart, bottom + 1);
@@ -561,7 +576,7 @@ export function classifyAntigravityPaneActivity(
   }
 
   // 1. Live interactive prompt cards outrank everything else.
-  const card = detectAntigravityPromptCard(effectiveContent);
+  const card = detectAntigravityPromptCard(effectiveContent, options.composerSnapshot?.cursor);
   if (card) {
     return { state: "attention", reason: card.reason, evidence: card.evidence };
   }
@@ -661,7 +676,7 @@ export function inspectAntigravityComposerInput(snapshot: ComposerSnapshot | nul
   }
 
   // Never classify an active approval/question/trust card as an editable empty composer.
-  if (detectAntigravityPromptCard(plainLines.join("\n"))) {
+  if (detectAntigravityPromptCard(plainLines.join("\n"), snapshot.cursor)) {
     return unknownComposerInput("active_prompt_card", snapshot.cursor);
   }
 
@@ -772,9 +787,18 @@ export function inspectAntigravityComposerInput(snapshot: ComposerSnapshot | nul
   };
 }
 
+/** The cursor is in a run of non-blank rows that a prompt line opens: possibly a draft without a frame we recognize. */
+function cursorInPromptBlock(plainLines: readonly string[], cursor: CursorPosition): boolean {
+  for (let row = cursor.y; row >= 0 && plainLines[row]?.trim(); row--) {
+    if (isComposerPromptLine(plainLines[row]!)) return true;
+  }
+  return false;
+}
+
 /**
  * What a deliberate override would type into, read under the delivery lease: a native approval/question/trust menu, or
- * the composer. A card quoted above a composer that holds a draft is not a menu: typing there would join the draft.
+ * the composer. A card quoted above a composer that holds a draft is not a menu: typing there would join the draft. Nor
+ * is one that may itself be draft text, which refuses as unreadable.
  */
 export function inspectAntigravityOverrideTarget(
   snapshot: ComposerSnapshot | null,
@@ -782,11 +806,16 @@ export function inspectAntigravityOverrideTarget(
   const input = inspectAntigravityComposerInput(snapshot);
   if (!snapshot || input.unknownReason !== "active_prompt_card") return { target: "composer", input };
   const plainLines = stripAntigravityAnsi(snapshot.screen).replace(/\r\n/g, "\n").split("\n");
-  const card = detectAntigravityPromptCard(plainLines.join("\n"));
+  const card = detectAntigravityPromptCard(plainLines.join("\n"), snapshot.cursor);
   const composer = locateAntigravityComposer(plainLines);
   if (!card) return { target: "composer", input };
-  if (composer && !composer.emptyOrPlaceholder && card.endLine < composer.firstRow) {
-    return { target: "composer", input: { ...input, state: "text", rows: composer.rows, unknownReason: undefined } };
+  if (composer && !composer.emptyOrPlaceholder) {
+    return { target: "composer", input: card.endLine < composer.firstRow
+      ? { ...input, state: "text", rows: composer.rows, unknownReason: undefined }
+      : { ...input, unknownReason: "ambiguous_prompt_card" } };
+  }
+  if (cursorInPromptBlock(plainLines, snapshot.cursor)) {
+    return { target: "composer", input: { ...input, unknownReason: "ambiguous_prompt_card" } };
   }
   return { target: "menu", card };
 }
@@ -826,7 +855,7 @@ export function annotateAntigravityInputBox(
 
   const styledLines = parseStyledScreenLines(styledScreen);
   const plainLines = styledLines.map((row) => row.map((c) => c.ch).join(""));
-  if (detectAntigravityPromptCard(plainLines.join("\n"))) {
+  if (detectAntigravityPromptCard(plainLines.join("\n"), cursor)) {
     return mk("no-input-box", "high", "An Antigravity interactive prompt card is active rather than the composer.", null, null, ["active prompt card"]);
   }
 

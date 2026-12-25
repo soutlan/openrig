@@ -67,12 +67,17 @@ export function antigravityOverrideCheck(input: {
 /** The pane couldn't be captured at all, as opposed to a screen that was read and not recognized. */
 const UNREAD_PANE_REASONS: ReadonlySet<string> = new Set(["capture_failed", "empty_capture", "tmux_unavailable", "session_missing"]);
 
+/** No automated send types into a pane nobody could look at: an unseen card or draft would take the text and its Enter. */
+export function antigravityPaneUnread(runtime: string | null, readiness: AgentActivity): boolean {
+  return runtime === "antigravity" && readiness.state === "unknown" && UNREAD_PANE_REASONS.has(readiness.reason);
+}
+
 /**
  * `agy` posts no hook for a card that opens after Stop, nor for a draft. So the current screen refuses with whatever
- * waits there, and one that couldn't be captured doesn't let an idle hook vouch for it. Null lets the hook stand.
+ * waits there, and no idle or running hook vouches for one that couldn't be captured. Null lets the hook stand.
  */
 export function antigravityPaneVeto(runtime: string | null, hook: AgentActivity, pane: AgentActivity): AgentActivity | null {
   if (runtime !== "antigravity") return null;
   if (pane.state === "needs_input") return pane;
-  return hook.state === "idle" && pane.state === "unknown" && UNREAD_PANE_REASONS.has(pane.reason) ? pane : null;
+  return hook.state !== "needs_input" && antigravityPaneUnread(runtime, pane) ? pane : null;
 }

@@ -39,8 +39,8 @@ import {
   PiUsageEntriesStore, hasPiUsageChargesTable, hasPiUsageEntriesTable, validPiProviderCharge, validPiUsageFact,
 } from "../domain/pi-usage-entries-store.js";
 import {
-  antigravityElicitationAfterClear,
   antigravityHookEvidenceOverride,
+  antigravityOpenQuestionAfter,
   handleAntigravitySessionIdentity,
   isAntigravityCrossRuntimeHook,
 } from "../domain/antigravity-activity.js";
@@ -1233,9 +1233,10 @@ function recordHookActivity(c: Context, store: AgentActivityStore, body: Record<
       activity: result.activity,
       route: hookRelayRoute(body.relayRoute),
     });
-    if (runtime === "antigravity" && result.activity.rawEvent === "PermissionPromptCleared") {
-      const question = antigravityElicitationAfterClear(store, { nodeId: emitted.nodeId, sessionName: emitted.sessionName,
-        generation: result.activity.generation ?? null, occurredAt: result.activity.eventAt ?? result.activity.sampledAt });
+    if (runtime === "antigravity") {
+      const { generation = null, eventAt, sampledAt, rawEvent, rawSubtype } = result.activity;
+      const question = antigravityOpenQuestionAfter(store, { nodeId: emitted.nodeId, sessionName: emitted.sessionName,
+        generation, occurredAt: eventAt ?? sampledAt, rawEvent, rawSubtype });
       if (question) recordHookActivity(c, store, { ...question });
     }
   }

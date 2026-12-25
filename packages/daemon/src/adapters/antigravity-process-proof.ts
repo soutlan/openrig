@@ -44,9 +44,12 @@ export function isAntigravityProcessRow(row: Pick<NativeProcessRow, "command"> &
   return executableBaseName(firstArg) === "agy";
 }
 
-/** `T` (job-control stop) and `t` (tracing stop), and a zombie, can't act on terminal input. */
+/** Running, sleeping or idle. A stopped (`T`, `t`), zombie, dead or unrecognized state can't be taken to read input. */
+const LIVE_STATE = /^[RSDIU]/;
+
+/** A state that was read and isn't a live one. An unread state is left to `proveAntigravityPaneProcess`, which reads it. */
 function cannotRun(row: AntigravityProcessRow): boolean {
-  return /^[TtZ]/.test(row.state ?? "");
+  return row.state !== undefined && !LIVE_STATE.test(row.state);
 }
 
 /** The pane's terminal belongs to `row`'s process group. Windows has no process groups; there the lineage is the proof. */
@@ -107,11 +110,11 @@ export type AntigravityPaneProof =
   | { ok: true; panePid: number; process: NativeProcessRow & { startedAt: string }; chain: NativeProcessRow[] }
   | {
       ok: false;
-      reason: AntigravityProcessRejection | "pane_pid_unavailable" | "process_table_unavailable" | "pane_pid_changed" | "process_changed";
+      reason: AntigravityProcessRejection | "agy_state_unreadable" | "pane_pid_unavailable" | "process_table_unavailable" | "pane_pid_changed" | "process_changed";
     };
 
-/** macOS `ps` listings carry no run state; read it for the selected chain only. Unread states stay unknown. */
-async function readDarwinStates(pids: readonly number[]): Promise<Map<number, string>> {
+/** The process table carries run states on Linux only (macOS's `ps` listing isn't asked for them): read them for `pids`. */
+async function readProcessStates(pids: readonly number[]): Promise<Map<number, string>> {
   const { stdout } = await execFileAsync("ps", ["-o", "pid=,state=", "-p", pids.join(",")], { encoding: "utf-8", timeout: 2_000 });
   return new Map(stdout.split("\n").flatMap((line) => {
     const match = /^\s*(\d+)\s+(\S+)/.exec(line);
@@ -121,7 +124,8 @@ async function readDarwinStates(pids: readonly number[]): Promise<Map<number, st
 
 /**
  * Prove the pane's `agy` across two samples: the same pane root, the same process (PID and start time), and still the
- * unique foreground chain on the second look. Any unreadable observation refuses.
+ * unique foreground chain on the second look, with every process in that chain in a live run state. Any unreadable
+ * observation refuses, an unknown run state included, whichever lister supplied the table. Windows has no run states.
  */
 export async function proveAntigravityPaneProcess(input: {
   target: string;
@@ -131,8 +135,6 @@ export async function proveAntigravityPaneProcess(input: {
   readStates?: (pids: readonly number[]) => Promise<ReadonlyMap<number, string>>;
 }): Promise<AntigravityPaneProof> {
   const list = input.listProcesses ?? listNativeProcessesOrThrow;
-  const readStates = input.readStates
-    ?? (process.platform === "darwin" && !input.listProcesses ? readDarwinStates : undefined);
 
   const sample = async (): Promise<AntigravityPaneProof> => {
     const panePid = await input.tmux.getPanePid(input.target).catch(() => null);
@@ -150,21 +152,18 @@ export async function proveAntigravityPaneProcess(input: {
 
   const first = await sample();
   if (!first.ok) return first;
-  if (readStates) {
-    let states: ReadonlyMap<number, string>;
-    try {
-      states = await readStates(first.chain.map((row) => row.pid));
-    } catch {
-      return { ok: false, reason: "process_table_unavailable" };
-    }
-    if (first.chain.some((row) => cannotRun({ ...row, state: states.get(row.pid) ?? row.state }))) {
-      return { ok: false, reason: "agy_suspended" };
-    }
-  }
   const second = await sample();
   if (!second.ok) return second;
   if (second.panePid !== first.panePid) return { ok: false, reason: "pane_pid_changed" };
   if (!sameAntigravityProcess(first.process, second.process)) return { ok: false, reason: "process_changed" };
+
+  const unread = second.chain.filter((row) => row.platform !== "win32" && !row.state).map((row) => row.pid);
+  if (unread.length > 0) {
+    const states = await (input.readStates ?? readProcessStates)(unread).catch(() => null);
+    const read = unread.map((pid) => states?.get(pid));
+    if (read.some((state) => state && !LIVE_STATE.test(state))) return { ok: false, reason: "agy_suspended" };
+    if (read.some((state) => !state)) return { ok: false, reason: "agy_state_unreadable" };
+  }
   return second;
 }
 

@@ -16,15 +16,19 @@ export const AGY_DRAFT_SCREEN = agyScreen("refactor the cache layer before mergi
 export const AGY_FILE_EDIT_CARD = ["Accept this file edit?", "1. Yes", "2. Always allow edits in this session", "3. No", "↑/↓ Navigate · tab Amend"].join("\n");
 export const AGY_QUESTION_CARD = ["Question 1/1: Which database?", "1. SQLite", "2. Postgres", "↑/↓ Navigate · enter Select · esc Skip"].join("\n");
 
-/** A pane's shell and the `agy` it runs, as `ps` lists them; `agy` holds the terminal unless told otherwise. */
-export function agyPane(startedAt: string, opts: { shellPid?: number; agyPid?: number; foreground?: boolean; state?: string } = {}): NativeProcessRow[] {
+/** A draft that quotes a whole approval card, as the composer shows it. */
+export const agyQuotedCardDraft = (card: string) => agyScreen(["why did it ask me this?", ...card.split("\n").map((line) => `  ${line}`)].join("\n"));
+
+/** A pane's shell and the `agy` it runs, both alive; `agy` holds the terminal unless told otherwise. `state: null` leaves run states unread. */
+export function agyPane(startedAt: string, opts: { shellPid?: number; agyPid?: number; foreground?: boolean; state?: string | null } = {}): NativeProcessRow[] {
   const shell = opts.shellPid ?? 1000;
   const agy = opts.agyPid ?? 1001;
   const holder = opts.foreground === false ? shell : agy;
   return [
-    { pid: shell, ppid: 1, pgid: shell, tpgid: holder, command: "-zsh", executableName: "zsh", startedAt: "2026-12-25T09:00:00.000Z" },
+    { pid: shell, ppid: 1, pgid: shell, tpgid: holder, command: "-zsh", executableName: "zsh", startedAt: "2026-12-25T09:00:00.000Z",
+      ...(opts.state === null ? {} : { state: "Ss" }) },
     { pid: agy, ppid: shell, pgid: agy, tpgid: holder, command: "agy --no-server --agent openrig-lead", executableName: "agy", startedAt,
-      ...(opts.state ? { state: opts.state } : {}) },
+      ...(opts.state === null ? {} : { state: opts.state ?? "S+" }) },
   ];
 }
 
