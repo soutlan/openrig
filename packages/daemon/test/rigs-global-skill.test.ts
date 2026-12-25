@@ -118,7 +118,7 @@ describe("the rigs skill installed globally", () => {
   });
 
   it("rejects malformed prerelease or build-metadata versions rather than stripping them blindly (PR #6 P2)", async () => {
-    for (const malformed of ["0.8.4-", "0.8.4+bad suffix"]) {
+    for (const malformed of ["0.8.4-", "0.8.4+bad suffix", "0.8.4-01", "0.8.4-rc.01+build"]) {
       const root = mkdtempSync(join(os.tmpdir(), "rigs-global-malformed-"));
       roots.push(root);
       vi.stubEnv("OPENRIG_HOME", root);

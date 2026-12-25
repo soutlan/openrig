@@ -335,6 +335,31 @@ describe("Antigravity pane classifier, prompt cards, composer draft guard, and p
       annotateAntigravityInputBox(multilineDraftWithInnerRule, { x: 4, y: 3, width: 80, height: 24 }),
     ).toMatchObject({ status: "typed" });
 
+    // 6b. PR #6 P1-1 follow-up regression: if a framed layout fails geometry/prompt validation
+    //     (e.g. indented first line `  > Explain this` followed by `    >`), it must fail closed
+    //     rather than falling through into the unframed scanner and reading `    >` as empty.
+    const framedIndentedDraft = [
+      rule,
+      "  > Explain this",
+      "    >",
+      rule,
+      "agent (model) /agents",
+    ].join("\n");
+    expect(classifyAntigravityPaneActivity(framedIndentedDraft)).toMatchObject({
+      state: "unknown",
+      reason: "unrecognized_screen",
+    });
+    expect(
+      inspectAntigravityComposerInput({
+        screen: framedIndentedDraft,
+        cursor: { x: 6, y: 2, width: 80, height: 24 },
+        inMode: false,
+      }),
+    ).toMatchObject({ state: "unknown", unknownReason: "unrecognized_composer" });
+    expect(
+      annotateAntigravityInputBox(framedIndentedDraft, { x: 6, y: 2, width: 80, height: 24 }),
+    ).toMatchObject({ status: "no-input-box" });
+
     // 7. PR #6 P1-2 regression: authored prose mentioning `Plan:` and `(shift+tab to cycle)` must
     //    NOT match the verified agy mode placeholders (neither in plain capture nor unstyled snapshot).
     const proseLookingLikeMode = [
