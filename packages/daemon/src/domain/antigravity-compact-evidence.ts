@@ -588,7 +588,7 @@ function readConversationDbEvidence(
     const earliestRow = db.prepare(
       `SELECT idx,
         CASE WHEN length(metadata) <= ? THEN metadata ELSE NULL END AS metadata,
-        CASE WHEN metadata IS NULL AND length(step_payload) <= ? THEN step_payload ELSE NULL END AS step_payload
+        CASE WHEN length(step_payload) <= ? THEN step_payload ELSE NULL END AS step_payload
        FROM steps ORDER BY idx ASC LIMIT 1`,
     ).get(DB_MAX_STEP_BLOB_BYTES, DB_MAX_STEP_BLOB_BYTES) as { idx?: unknown; metadata?: Uint8Array | null; step_payload?: Uint8Array | null } | undefined;
     if (earliestRow) {
@@ -599,14 +599,13 @@ function readConversationDbEvidence(
     const rows = db.prepare(
       `SELECT idx, step_type, status,
         CASE WHEN length(metadata) <= ? THEN metadata ELSE NULL END AS metadata,
-        CASE WHEN (step_type = ? OR metadata IS NULL) AND length(step_payload) <= ? THEN step_payload ELSE NULL END AS step_payload
+        CASE WHEN length(step_payload) <= ? THEN step_payload ELSE NULL END AS step_payload
        FROM steps
        WHERE step_type IN (?, ?)
        ORDER BY idx DESC
        LIMIT ?`,
     ).all(
       DB_MAX_STEP_BLOB_BYTES,
-      ANTIGRAVITY_DB_STEP_USER_INPUT,
       DB_MAX_STEP_BLOB_BYTES,
       ANTIGRAVITY_DB_STEP_USER_INPUT,
       ANTIGRAVITY_DB_STEP_CHECKPOINT,

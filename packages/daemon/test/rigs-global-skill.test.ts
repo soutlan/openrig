@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import os from "node:os";
 import { join, resolve } from "node:path";
 import { createDaemon } from "../src/startup.js";
+import * as daemonVersion from "../src/domain/daemon-version.js";
 import { getDaemonVersion } from "../src/domain/daemon-version.js";
 import { PluginVendorService } from "../src/domain/plugin-vendor-service.js";
 
@@ -96,6 +97,23 @@ describe("the rigs skill installed globally", () => {
       expect(readFileSync(join(claude, ".openrig-vendor-version"), "utf8")).toBe(`${getDaemonVersion()}\n`);
       expect(readFileSync(join(skillsSh, "SKILL.md"), "utf8")).toBe("# rigs, installed by skills.sh\n");
       expect(existsSync(join(skillsSh, ".openrig-vendor-version"))).toBe(false);
+    } finally { db.close(); }
+  });
+
+  it("strips semver prerelease suffix when writing the numeric vendor version marker", async () => {
+    const root = mkdtempSync(join(os.tmpdir(), "rigs-global-prerelease-"));
+    roots.push(root);
+    vi.stubEnv("OPENRIG_HOME", root);
+    vi.stubEnv("OPENRIG_NO_KERNEL", "1");
+    vi.spyOn(os, "homedir").mockReturnValue(root);
+    vi.spyOn(daemonVersion, "getDaemonVersion").mockReturnValue("0.8.4-prerelease.1");
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const { db } = await createDaemon({ dbPath: ":memory:", tmuxExec: async () => "", cmuxFactory: async () => { throw new Error("inert fixture"); } });
+    try {
+      const claude = join(root, ".claude/skills/rigs");
+      expect(readFileSync(join(claude, ".openrig-vendor-version"), "utf8")).toBe("0.8.4\n");
+      expect(errSpy.mock.calls.flat().join("\n")).not.toContain("global rigs skill setup warning");
     } finally { db.close(); }
   });
 });

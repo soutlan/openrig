@@ -1954,12 +1954,14 @@ export class ClaudeCompactionEnforcer {
         attemptId: attempt?.attemptId ?? rec?.attemptId ?? null,
         occupantGeneration: stageGen ?? this.resolveOccupantGeneration?.(input.sessionName) ?? null,
       }) : null;
-      const recapInspection = this.spec.inspectDurableRecap?.({
-        sessionName: input.sessionName,
-        mapPath: rec?.mapPath ?? attempt?.mapPath ?? "",
-        marker: rec?.marker ?? attempt?.marker ?? "",
-        settingsStore: this.settingsStore,
-      }) ?? null;
+      const recapInspection = this.restoreCarry.get(input.sessionName)?.skipMap
+        ? null
+        : (this.spec.inspectDurableRecap?.({
+          sessionName: input.sessionName,
+          mapPath: rec?.mapPath ?? attempt?.mapPath ?? "",
+          marker: rec?.marker ?? attempt?.marker ?? "",
+          settingsStore: this.settingsStore,
+        }) ?? null);
       if (recapInspection && !recapInspection.exists) {
         const activeAttemptId = rec?.attemptId ?? attempt?.attemptId ?? "unknown";
         if (this.missingRecap.get(input.sessionName)?.attemptId !== activeAttemptId) {
@@ -3298,6 +3300,24 @@ export class ClaudeCompactionEnforcer {
     else if (manual?.stage === "skipped-or-failed" && manual.reason === "no_compact_boundary") this.setManualStage(session, "compact-sent", undefined, manual.operatorInitiated);
     if (watch.carry) this.restoreCarry.set(session, watch.carry); else this.restoreCarry.delete(session);
     if (watch.record) this.records.set(session, watch.record);
+    if (this.spec.onBeforeCompactWrite) {
+      try {
+        const policy = this.resolvePolicy();
+        const { attemptMapPath } = this.restoreMapFields(session);
+        const mapPath = attemptMapPath ?? (watch.carry?.skipMap ? "" : (own?.mapPath ?? ""));
+        this.spec.onBeforeCompactWrite({
+          sessionName: session,
+          attemptId: watch.attemptId,
+          mapPath,
+          sessionId: watch.sessionId ?? own?.sessionId ?? null,
+          transcriptPath: watch.transcriptPath ?? own?.compactTranscriptPath ?? null,
+          openrigHome: this.openrigHome,
+          policy,
+        });
+      } catch {
+        // best-effort marker rewrite; restore prompt omits the marker line if absent
+      }
+    }
     this.lastAutoCompactAt.set(session, this.now());
     this.triggeredAboveThreshold.add(session);
     this.pendingPostCompactRestore.set(session, this.firstPostCompactStage);

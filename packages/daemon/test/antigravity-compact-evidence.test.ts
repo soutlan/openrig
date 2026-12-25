@@ -520,4 +520,48 @@ describe("antigravityCompactEvidenceSince and CHECKPOINT confirmation (ticket 01
       observedAt: checkpointAt,
     });
   });
+
+  // PR #5 P3-1 regression: non-null empty or timestamp-less steps.metadata still falls back to
+  // size-bounded steps.step_payload embedded metadata timestamp on both earliestRow and CHECKPOINT.
+  it("falls back to step_payload timestamp when steps.metadata is non-null but lacks created_at (P3-1)", () => {
+    const sinceMs = Date.parse("2026-12-25T13:00:00.000Z");
+    const earlyMs = sinceMs - 15_000;
+    const compactMs = sinceMs + 1_000;
+    const checkpointMs = sinceMs + 2_500;
+
+    const timestampLessMetadata = encodeVarintField(9, 1);
+    const checkpointPayloadWithEmbeddedTs = encodeLengthDelimited(5, encodeStepMetadata(checkpointMs));
+
+    writeConversationDb(UUID_A, {
+      metadataSessionId: UUID_A,
+      steps: [
+        {
+          idx: 0,
+          stepType: ANTIGRAVITY_DB_STEP_USER_INPUT,
+          status: ANTIGRAVITY_DB_STATUS_DONE,
+          metadata: Buffer.alloc(0),
+          stepPayload: encodeUserInputPayload("early", { embeddedMetadataMs: earlyMs }),
+        },
+        {
+          idx: 1,
+          stepType: ANTIGRAVITY_DB_STEP_USER_INPUT,
+          status: ANTIGRAVITY_DB_STATUS_DONE,
+          metadata: timestampLessMetadata,
+          stepPayload: encodeUserInputPayload("/compact", { embeddedMetadataMs: compactMs }),
+        },
+        {
+          idx: 2,
+          stepType: ANTIGRAVITY_DB_STEP_CHECKPOINT,
+          status: ANTIGRAVITY_DB_STATUS_DONE,
+          metadata: timestampLessMetadata,
+          stepPayload: checkpointPayloadWithEmbeddedTs,
+        },
+      ],
+    });
+
+    expect(antigravityCompactEvidenceSince(null, sinceMs, { sessionId: UUID_A, homeDir })).toEqual({
+      state: "compacted",
+      observedAt: checkpointMs,
+    });
+  });
 });
