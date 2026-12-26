@@ -263,7 +263,7 @@ test("1.8.0: the public tokens are byte-identical to 1.7.1's; only the app scope
 
 test("1.8.0: the app tokens the v2 design uses, at its values", () => {
   const app = appScope(read("tokens.css"));
-  for (const v of ["--or-mark: #ffb84d", "--or-idle: #5d5b55", "--or-selected: #262622", "--or-selected-ring: #3d3d36", "--or-popover: #1d1d1a",
+  for (const v of ["--or-mark: #ff4d9a", "--or-idle: #5d5b55", "--or-selected: #262622", "--or-selected-ring: #3d3d36", "--or-popover: #1d1d1a",
     "--or-control-ring-open: #4a4a42", "--or-guide: #23231f", "--or-tile-ring-on: #6d6b62", "--or-meter-track: #2c2c28", "--or-chart-2: #8fb8de",
     "--or-ok-ring: #3d5a2e", "--or-tag-sm-size: 10px", "--or-tag-sm-lh: 12px", "--or-radius-lg: 8px",
     "--or-placeholder: #8d8a82", "--or-faint: #6f6d66"]) assert.ok(app.includes(v), `app ${v}`);

@@ -371,15 +371,14 @@ test("narrow: the places list hangs from the header inside the gutters, never fr
 });
 
 // ---------- the header, the "No network" case, the phone frame ----------
-test("v2 header: the O mark is the wordmark's first path in --or-mark, then the product's name; a link home that reports its intent", async () => {
-  const { WORDMARK_PATHS } = await import("../web/kit/wordmark.mjs");
-  assert.equal(mod.MARK_PATH, WORDMARK_PATHS[0], "one drawing: the O of the wordmark");
+test("v2 header: the myO mark, its letters and gate in --or-mark and its O in the text colour, then the product's name; a link home that reports its intent", () => {
   const { s, r, q } = mount({ product: "Studio" });
   const home = q("[part=home]");
   assert.equal(home.localName, "a"); assert.equal(home.getAttribute("href"), "/");
   assert.ok(q("slot[name=brand]").querySelector("[part=home]"), "the mark is the brand slot's fallback, so a consumer's own brand still replaces it");
-  assert.equal(home.querySelector("path").getAttribute("d"), WORDMARK_PATHS[0]);
-  assert.equal(home.querySelector("svg").getAttribute("viewBox"), "8 -754 596 808");
+  assert.deepEqual([...home.querySelectorAll("path")].map((p) => [p.getAttribute("class"), p.getAttribute("d")]),
+    [["ors-mark-accent", mod.MARK_ACCENT_PATH], ["ors-mark-ink", mod.MARK_INK_PATH]]);
+  assert.equal(home.querySelector("svg").getAttribute("viewBox"), "0 -918 1875 1136", "centred on the O, so it lines up with the product's name");
   assert.equal(home.querySelector("svg").getAttribute("aria-hidden"), "true");
   assert.equal(home.textContent, "Studio"); assert.equal(home.getAttribute("aria-label"), "OpenRig Studio");
   s.setAttribute("home-href", "/studio/"); s.setAttribute("home-label", "Studio home");
@@ -391,7 +390,7 @@ test("v2 header: the O mark is the wordmark's first path in --or-mark, then the 
   home.dispatchEvent(e);
   assert.deepEqual(seen, [{ href: "/studio/", from: "home" }]);
   const css = [...r.querySelectorAll("style")].map((x) => x.textContent).join("\n");
-  assert.match(css, /\.ors-mark \{[^}]*fill: var\(--_mark\)/); assert.match(css, /--_mark: var\(--or-mark, #ffb84d\)/);
+  assert.match(css, /\.ors-mark \{[^}]*fill: var\(--_ink\)/); assert.match(css, /\.ors-mark-accent \{ fill: var\(--_mark\); \}/); assert.match(css, /--_mark: var\(--or-mark, #ff4d9a\)/);
   // 1.26.0: narrow keeps the product's own name, without "Studio"; a product with no name of its own still folds away.
   assert.match(css, /:host\(\[narrow\]\) \.ors-product:not\(\.named\), :host\(\[narrow\]\) \.ors-product-kind, :host\(\[narrow\]\) \.ors-product-sep \{ display: none; \}/, "the phone header names which Studio, not the word Studio");
   const named = mount({ product: "Studio · General team · Hosted machine 1" });

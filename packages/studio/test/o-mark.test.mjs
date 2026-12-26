@@ -1,6 +1,6 @@
 // The OpenRig O mark is the icon of every OpenRig surface: the tab (favicon.svg, favicon.ico), the phone's home screen
-// (apple-touch-icon.png, the manifest's 192 and 512) and the manifest named "OpenRig". One source, the kit's mark.mjs (openrig.ai's own
-// favicon set); Studio serves it and its page links it.
+// (apple-touch-icon.png, the manifest's 192 and 512) and the manifest named "OpenRig". One source, the kit's mark.mjs (this fork's own
+// carabiner O, with a pink gate); Studio serves it and its page links it.
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -18,7 +18,7 @@ test("the kit's mark: a real ICO (32 and 16), PNGs at 180, 192 and 512, the SVG 
   assert.deepEqual(pngSize(markBytes(ICON_192_PNG_B64)), [192, 192]);
   assert.deepEqual(pngSize(markBytes(ICON_512_PNG_B64)), [512, 512]);
   assert.match(MARK_SVG, /^<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#111210"\/>/);
-  assert.match(MARK_SVG, /fill="#ffb84d"/, "the amber O");
+  assert.match(MARK_SVG, /<path fill="#eeeae2" [^>]+><path fill="#ff4d9a" /, "the O, then its pink gate");
   const m = JSON.parse(markManifest());
   assert.equal(m.name, "OpenRig"); assert.equal(m.short_name, "OpenRig"); assert.equal(m.start_url, "/");
   assert.deepEqual(m.icons.map((i) => [i.src, i.sizes]), [["/icon-192.png", "192x192"], ["/icon-512.png", "512x512"]]);

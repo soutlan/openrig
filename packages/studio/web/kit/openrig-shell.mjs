@@ -4,7 +4,7 @@
 // beyond a few overridable labels; the page that uses it passes everything in. Consumers may pin a byte-for-byte copy of this file.
 //
 // ## Layout (wide)
-//   header:  [O mark + product name (slot "brand" replaces both)] [the network chooser] ............ [slot "help"] [slot "header-actions"]
+//   header:  [myO mark + product name (slot "brand" replaces both)] [the network chooser] ............ [slot "help"] [slot "header-actions"]
 //   frame:   <nav> tool strip (slot "tools")  |  sidebar: <nav> holding slots "sidebar" and "rail"  |  <main> (default slot)
 //   drawer:  slot "drawer", after the frame: the consumer's own drawer element (e.g. the kit's <or-drawer>), which places itself.
 // The header is 52px, the tool strip 72 (an icon over an 11px label), the sidebar 256 (--or-topbar, --or-toolstrip, --or-sidebar). A
@@ -131,9 +131,11 @@ let uid = 0;
 
 // Lucide paths (ISC): chevron-down and menu, stroked in the text colour.
 const ICONS = { chevron: ["m6 9 6 6 6-6"], menu: ["M4 5h16", "M4 12h16", "M4 19h16"], more: ["M5 12h.01", "M12 12h.01", "M19 12h.01"] };
-// The OpenRig O mark: the wordmark's first path (kit wordmark.mjs WORDMARK_PATHS[0]; a test keeps the two equal), drawn in --or-mark.
-export const MARK_PATH = "M306.0 -14.0Q426.0 -14.0 495.0 59.5Q564.0 133.0 564.0 272.0V428.0Q564.0 563.0 495.0 638.5Q426.0 714.0 306.0 714.0Q186.0 714.0 117.0 638.5Q86.79292297363281 605.4473266601562 69.80999755859375 560.9911499023438L198.7979278564453 531.2119750976562Q211.2019805908203 556.6514892578125 233.0 573.0Q261.0 594.0 306.0 594.0Q351.0 594.0 378.5 573.0Q406.0 552.0 419.0 516.0Q432.0 480.0 432.0 436.0V264.0Q432.0 194.0 405.0 150.0Q378.0 106.0 306.0 106.0Q234.0 106.0 207.0 150.0Q180.0 194.0 180.0 264.0V436.0Q180.0 456.5721130371094 182.7324981689453 475.3953552246094L54.454036712646484 505.0107727050781Q48.0 469.2881164550781 48.0 428.0V272.0Q48.0 133.0 117.0 59.5Q186.0 -14.0 306.0 -14.0Z";
-const MARK_VIEWBOX = "8 -754 596 808";
+// The header's mark, "myO": the letters and the O's open gate in --or-mark (pink), the O itself in the text colour. The O is the kit's
+// O mark (mark.mjs). The box is centred on the O, so the O lines up with the words beside it and the y hangs below.
+export const MARK_ACCENT_PATH = "M570 -522Q648 -522 692 -475Q736 -428 736 -343V-12Q736 -7 732.5 -3.5Q729 0 724 0H607Q602 0 598.5 -3.5Q595 -7 595 -12V-312Q595 -353 574 -377Q553 -401 518 -401Q483 -401 461 -377Q439 -353 439 -313V-12Q439 -7 435.5 -3.5Q432 0 427 0H311Q306 0 302.5 -3.5Q299 -7 299 -12V-312Q299 -352 277 -376.5Q255 -401 220 -401Q188 -401 166.5 -382Q145 -363 141 -329V-12Q141 -7 137.5 -3.5Q134 0 129 0H12Q7 0 3.5 -3.5Q0 -7 0 -12V-502Q0 -507 3.5 -510.5Q7 -514 12 -514H129Q134 -514 137.5 -510.5Q141 -507 141 -502V-463Q141 -460 143 -459Q145 -458 147 -461Q188 -522 274 -522Q324 -522 361.5 -501Q399 -480 419 -441Q422 -435 426 -441Q448 -482 485.5 -502Q523 -522 570 -522ZM822 199Q819 199 817 195.5Q815 192 815 187V95Q815 90 818.5 86.5Q822 83 827 83Q869 82 893.5 76Q918 70 932.5 53Q947 36 955 3Q956 1 955 -3L791 -501Q790 -503 790 -506Q790 -515 801 -515H926Q937 -515 940 -505L1024 -181Q1025 -178 1027 -178Q1029 -178 1030 -181L1114 -505Q1117 -515 1128 -515H1250Q1256 -515 1258.5 -511.5Q1261 -508 1259 -501L1086 19Q1061 92 1035 128.5Q1009 165 962 182Q915 199 829 199H822ZM1530.8 -499.2C1516.4 -485.9 1502.9 -470.6 1490.3 -453.3L1368.4 -285.4C1364.1 -279.5 1360 -273.6 1356.2 -267.6C1340 -237 1348.3 -198.4 1377.1 -177.5C1408.6 -154.6 1452.7 -161.6 1475.5 -193.1L1476.8 -192.1C1480.3 -198.7 1484.4 -205.2 1489.1 -211.7L1597.8 -361.3C1606.8 -373.7 1616.8 -384 1627.5 -392.3ZM1441.3 -217.9C1432.2 -205.3 1414.5 -202.5 1401.9 -211.7C1389.3 -220.8 1386.5 -238.5 1395.7 -251.1C1404.8 -263.7 1422.5 -266.5 1435.1 -257.3C1447.7 -248.2 1450.5 -230.5 1441.3 -217.9Z";
+export const MARK_INK_PATH = "M1606.2 12L1616.8 12C1771.7 12 1875 -91.3 1875 -246.2L1875 -453.8C1875 -608.7 1771.7 -712 1616.8 -712L1606.2 -712C1487.5 -712 1399.1 -651.4 1364.3 -553.3L1512.8 -522.1C1534.1 -551.6 1568.6 -569.4 1611.5 -570.9C1685.3 -568.3 1734 -517.6 1734 -442.5L1734 -257.5C1734 -182.4 1685.3 -131.7 1611.5 -129.1C1569.2 -130.6 1535.1 -147.9 1513.7 -176.7C1494.2 -144.6 1458.8 -123.1 1418.5 -123.1C1400.7 -123.1 1383.8 -127.3 1368.9 -134.8C1406.5 -43.7 1492.4 12 1606.2 12ZM1617.5 -129L1605.5 -129C1607.5 -129 1609.5 -129 1611.5 -129.1C1613.5 -129 1615.5 -129 1617.5 -129ZM1611.5 -570.9C1609.5 -571 1607.5 -571 1605.5 -571L1617.5 -571C1615.5 -571 1613.5 -571 1611.5 -570.9Z";
+const MARK_VIEWBOX = "0 -918 1875 1136";
 // The narrow bar's sections before More (up to five show as they are; six or more, the first four plus More).
 const BAR = 4;
 
@@ -144,7 +146,7 @@ const CSS = `
   --_text2: var(--or-text-2, #c9c6bd); --_nav: var(--or-nav-active, #23231f); --_sel: var(--or-side-selected, #1f1f1c);
   --_cring: var(--or-control-ring, #34342f); --_cring-open: var(--or-control-ring-open, #4a4a42); --_ph: var(--or-placeholder, #8d8a82);
   --_pop: var(--or-popover, #1d1d1a); --_selected: var(--or-selected, #262622); --_sring: var(--or-selected-ring, #3d3d36);
-  --_mark: var(--or-mark, #ffb84d);
+  --_mark: var(--or-mark, #ff4d9a);
   --_sans: var(--or-sans, "Helvetica Neue", Helvetica, Arial, sans-serif);
   --_mono: var(--or-mono, "SF Mono", Menlo, monospace);
   --_s1: var(--or-space-1, 4px); --_s2: var(--or-space-2, 8px); --_s3: var(--or-space-3, 12px); --_s4: var(--or-space-4, 16px);
@@ -182,7 +184,8 @@ const CSS = `
 :host([narrow]) .ors-head .ors-switch { flex: 1 1 auto; }
 .ors-brand { display: flex; align-items: center; min-width: 0; }
 .ors-home { display: flex; align-items: center; gap: 9px; color: var(--_ink); text-decoration: none; border-radius: var(--_rk); }
-.ors-mark { display: block; flex: none; width: 16px; height: 22px; fill: var(--_mark); }
+.ors-mark { display: block; flex: none; width: 50px; height: 30px; fill: var(--_ink); }
+.ors-mark-accent { fill: var(--_mark); }
 .ors-product { font-size: 15px; line-height: 22px; white-space: nowrap; }
 /* 1.26.0: narrow, the product's own name stays (which Studio you're in), without the word "Studio" before it, cut with an
    ellipsis when it's long; a product with no name of its own still folds away. */
@@ -308,7 +311,7 @@ const CSS = `
   .ors-sw, .ors-menu, .ors-places, .ors-more { outline: 1px solid CanvasText; outline-offset: -1px; }
   .ors-btn:focus-visible, .ors-list ::slotted(a:focus-visible), .ors-list ::slotted(button:focus-visible) { outline: 2px solid Highlight; outline-offset: -2px; }
   .ors-dot { border: 1px solid CanvasText; }
-  .ors-mark { fill: CanvasText; }
+  .ors-mark, .ors-mark-accent { fill: CanvasText; }
   .ors-side-foot { border-top: 1px solid CanvasText; }   /* its line is a shadow, which forced colours drop */
 }
 `;
@@ -328,8 +331,9 @@ function svg(attrs, paths) {
 const icon = (name) => svg({ class: "ors-icon", viewBox: "0 0 24 24" }, ICONS[name]);
 function mark() {
   const s = svg({ class: "ors-mark", viewBox: MARK_VIEWBOX, part: "mark" }, []);
-  const g = document.createElementNS(SVG_NS, "g"); g.setAttribute("transform", "scale(1,-1)");
-  const p = document.createElementNS(SVG_NS, "path"); p.setAttribute("d", MARK_PATH); g.append(p); s.append(g);
+  for (const [cls, d] of [["ors-mark-accent", MARK_ACCENT_PATH], ["ors-mark-ink", MARK_INK_PATH]]) {
+    const p = document.createElementNS(SVG_NS, "path"); p.setAttribute("class", cls); p.setAttribute("d", d); s.append(p);
+  }
   return s;
 }
 const ACTIVATES = (n) => n && n.nodeType === 1 && (n.matches?.("a[href], button, [role='menuitem'], [role='link']") ?? false);
