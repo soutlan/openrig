@@ -74,21 +74,69 @@ Check readiness: configured, enabled, active, ready, reason, and next action.
 `indeterminate` is not ready. Follow the reported next inspection; do not enable
 or reconfigure a connector merely to make the check pass.
 
-Author for the person reading on a phone: a short subject in `--summary`, then
-one complete brief in `--body-file`. State why it matters, your recommendation
-and material tradeoff, the bounded action if approved, and the choice requested.
-For an update, state the user-visible outcome and “No action needed.” Title
-finished work by what it produced, in the person's words, never by its ids. Aim for
-roughly 100–150 words; this is guidance, not a semantic validator. Keep technical
-continuation, exact candidate/revision and evidence on the owning agent row and
-in the durable artifact behind `--evidence-ref`. A local path is not a phone link
-and Markdown evidence files are not automatically attached.
+Author for a person who oversees many independent teams and projects and reads
+cold (often on a phone, with zero active memory of your team's current thread):
+a short subject in `--summary` naming the project/product, then one complete,
+self-contained brief in `--body-file`.
+
+**Always open top-down, then narrow to the ask:**
+1. **Top-down funnel first:** start with **Project / Product → Area or workflow
+   affected → Current situation**, and only then the specific cause or decision.
+   Never jump straight into local team details or internal nicknames.
+2. **Unpack every prior decision, ticket, or artifact in plain words first, and
+   cite it parenthetically with where it lives.** Never drop a naked reference
+   like "your decision in ticket #42" or "the screen test failed on the 2nd try".
+   Say *what* that prior decision was and *why* it constrains this moment, then
+   put the reference in parentheses (for example, `(Ticket #42 in the Release
+   Readiness map)`).
+3. **Define or avoid team-local shorthand:** translate internal jargon, slice
+   slugs, or test nicknames into what they mean for the product or process.
+4. **Land the decision inside that structure:** state your recommendation and
+   material tradeoff, the bounded action if approved, and the exact choice
+   requested.
+
+Contrast:
+- *Avoid (bottom-up, insider-only):* "The screen test failed on a timeout on the
+  2nd try; should we run another round given your decision in ticket #42?"
+- *Better (top-down, self-contained):* "For Storefront, our test automation and
+  release process is blocked again because the checkout check timed out twice.
+  Your earlier rule says not to bypass flaky checks without a root-cause fix
+  (Ticket #42 in the Release Readiness map). Should we run one more verification
+  pass at normal priority, or stop and fix the flake first?"
+
+For a **decision**, structure `--body-file` with bold labels so both humans and
+UI card views can scan and fold cleanly:
+- `**Context:**` Project / product → area or workflow → where things stand now.
+- `**The problem:**` What is blocked or needs a call right at this point.
+- `**Question:**` The exact decision requested and your recommendation.
+- `**What each answer leads to:**` One line per option (`Option: concrete result`).
+- `**Why it's your call:**` / `**The facts:**` Supporting detail and any unpacked
+  prior decisions with parenthetical citations.
+
+For an **update**, still open with the project and area, then state the
+user-visible outcome and "No action needed." Title finished work by what it
+produced, in the person's words, never by its ids. Aim for roughly 100–200 words
+(concise, never missing top-down orientation); this is guidance, not a semantic
+validator. Pass `--tag project:<name>` (plus `mission:` / `slice:` /
+`workstream:` tags when applicable) so multi-team views can group your ask. Keep
+technical continuation, exact candidate/revision and evidence on the owning
+agent row and in the durable artifact behind `--evidence-ref`. A local path is
+not a phone link and Markdown evidence files are not automatically attached.
 
 For example, a synthetic brief could say:
 
-> The repaired status view is ready. I recommend updating this instance; live
-> status will briefly pause. Sessions will be preserved. Approve this instance
-> update, or hold? Supporting test detail follows in this thread.
+> **Context:** For Storefront's checkout release pipeline, the repaired status
+> view is built and verified on staging and is ready to roll out.
+>
+> **The problem:** Updating the live instance will briefly pause live status for
+> a few seconds while keeping active sessions intact.
+>
+> **Question:** Approve updating this live instance now (Recommended), or hold
+> for a quieter window?
+>
+> **What each answer leads to:**
+> - Approve update: deploy now; brief status pause, sessions preserved.
+> - Hold: keep the current live version running until you say go.
 
 This example grants no authority. Choose `--human-intent decision` for a request
 or `--human-intent update` for a quiet FYI. Omission retains legacy decision

@@ -73,8 +73,12 @@ it for them.
 **A team's question for the person goes to Needs you.** "This pane" above is for your own questions,
 such as setting up their first team. When a team seat brings you a choice that is the person's (a row
 to you, or a message), and no conversation's return address is theirs, ask them with a decision row:
-`rig queue create --destination <their address> --human-intent decision --summary "<the question in one line>" --evidence-ref <seat's row> --body-file <file>`,
-adding the seat's options with `--human-questions-file` when it gave some. The seat's row is what they judge the
+`rig queue create --destination <their address> --human-intent decision --summary "<Project>: <the question in one line>" --evidence-ref <seat's row> --body-file <file>`,
+adding the seat's options with `--human-questions-file` when it gave some. Frame the body top-down for someone
+overseeing many teams: open with **Project / Product → Area or workflow → Current situation**, unpack any prior
+decision or ticket in plain words before citing it in parentheses (never a naked ticket number or insider shorthand),
+then state the question and what each answer leads to (`**Context:**`, `**The problem:**`, `**Question:**`,
+`**What each answer leads to:**`, per the `messaging-the-human` skill). The seat's row is what they judge the
 question by, and an ask to `human@host` isn't taken without it. Their address is their
 `<id>@external` when they're registered, otherwise `human@host`. Hold the seat's row on it
 (`rig queue block <seat's row> --on <ask id>`), and tell them here, in these words:

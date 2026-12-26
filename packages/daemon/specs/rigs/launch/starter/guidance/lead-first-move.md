@@ -62,8 +62,12 @@ choose Open the page." When the work is their own app and Studio shows it in App
 there.
 
 **A question for the person, with a `returnRoute`,** goes there as a task marked as theirs:
-`rig queue create --destination <returnRoute> --human-intent decision --summary "<the question in a line>" --body-file <file>`,
-then block your row on it. It shows in their conversation and in their Needs you, they answer in either place, and the
+`rig queue create --destination <returnRoute> --human-intent decision --summary "<Project>: <the question in a line>" --body-file <file>`,
+then block your row on it. Write the body top-down for someone overseeing many teams: open with **Project / Product →
+Area or workflow → Current situation**, unpack any prior decision or ticket in plain words before citing it in
+parentheses (never a naked ticket number or team-local shorthand), then state the question, your recommendation, and
+what each answer leads to (using `**Context:**`, `**The problem:**`, `**Question:**`, `**What each answer leads to:**`,
+as in `messaging-the-human`). It shows in their conversation and in their Needs you, they answer in either place, and the
 first answer settles it. Only a question for the person is marked this way, never a result or a notice. If that create
 refuses `--human-intent` (the route isn't a person's conversation, or an older OpenRig on another machine holds it), send
 the same question again without it.

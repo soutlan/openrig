@@ -33,10 +33,12 @@ piece of work your team's seats finished or moved in that time:
 - who and when;
 - the links the records hold: the change a delivery shipped, a pull request, a preview, a test run, a decision, a file the work made in Studio's Files.
   When the records hold none (work done inside Studio, like an app or files), the line links its own Work item;
-- `facts`: what the record says, for you to read. Work that came or went through the network says so (`via: "network"`), with who asked
+- `facts`: what the record says, for you to read (including any `project`, `mission` and `slice` tags). Work that came or went through the network says so (`via: "network"`), with who asked
   (`from`) or where it went (`to`). A line the team sent out (`sent`: an answer back to the asker, a request to another participant) is its work too:
   say what it sent and what came of it (its `resolution`). The network's scheduled checks are marked `check`, and like ones are one line
   with a `count`: say them in one line ("checked the release checklist 11 times overnight") with what the latest found;
+- `teamContext`: the team's project/rig identity, roster purpose, and active missions gathered from records so you can orient a reader who oversees many teams;
+- `context`: empty, for you to write 1–2 plain sentences orienting the reader top-down (*Project / Product → Area or workflow → Where things stand today*) before the bullets;
 - `workstream`: the work's workstream by Studio's rule (a `workstream:` tag, else the workstream that covers its slice, mission, service, team or rig);
 - `what`: empty, for you to write.
 
@@ -67,13 +69,13 @@ two teams with the same pod name never share a post. Its label is the pod and ri
 own reminders cover it. A team on another machine links only what's outside any Studio, such as a pull request or a preview. Its Work items,
 files, decisions and workstreams aren't in this Studio, so they stay words and never become links here.
 
-Write each `what` as one sentence, and mark its links in the words. Drop a line that isn't work a person would want to know about.
+Write `context` as 1–2 plain sentences anchoring the reader top-down: which project or product this team works on, what area or process is active, and where things stand today. Write each `what` as one self-contained sentence (anchor the project/area, never drop insider shorthand or a naked ticket/decision reference—unpack what a prior decision was and why it applies, then cite it in parentheses), and mark its links in the words. Drop a line that isn't work a person would want to know about.
 Read `facts.progress` for work still open: useful drafts may be ready while a decision waits. Say what those drafts contain and what
 remains undecided. When the records name result files, open and verify them, then link the files in the post so the reader can use
 them. Use Studio's actual Files root and path; keep the Work link for context, and never guess a result link or call blocked work finished.
 When a better link exists than the one in the draft, such as the app the work built, add it to that line's `links` as `{ "target": "/apps/<app>", "text": "The app" }`
 (the shapes are under "How to write") and mark it. Give the post a `title` (the most
-important thing, in plain words) and a one-sentence `summary`. Then:
+important thing, in plain words, naming the project when helpful) and a one-sentence `summary` that reads top-down. Then:
 
 ```bash
 node <this skill's folder>/scripts/digests.mjs write post <absolute path>/draft.json
@@ -93,7 +95,7 @@ node <this skill's folder>/scripts/digests.mjs draft journal <workstream> --out 
 
 The draft gathers the posts about your workstream since its last journal (this morning's 05:00 posts included), with links to each, and the posts that name no workstream (read them and decide). It's your notes, not the page. Its reminder comes at 06:00, before the 07:00 front page. The header's drewOn lists the posts it draws on, a post from the day before as `<that day>/<id>` so it sits under your journal; take out any you don't use, and link each post you lean on in the words.
 
-Write the journal as the story of the workstream's day: what moved, what it means and what comes next, in your own words. Lead with the most important thing. Link the posts and the work where you lean on them. If something is at risk, say what and why in a sentence, linked. If the day was quiet, a few lines is the right length. Give it a title (the most important thing, plainly) and a one-sentence summary. Then `node …/digests.mjs write journal <your page>`.
+Write the journal as the story of the workstream's day: open top-down (which project/area this workstream covers and where things stand), then what moved, what it means and what comes next, in your own words. Lead with the most important thing. Link the posts and the work where you lean on them. If something is at risk, say what and why in a sentence, linked. If the day was quiet, a few lines is the right length. Use the same clean semantic HTML structure and classes as the front page (`.mast`, `.risk`, `.top`/`.rest`, `<article>`, `.kicker`, `<h2>`, `.standfirst`, short `<p>` paragraphs, `.more`) with no custom CSS classes or inline styles so native viewers like Rigline render it cleanly. Give it a title (the most important thing, plainly) and a one-sentence summary. Then `node …/digests.mjs write journal <your page>`.
 
 ## Today's front page (the location's top lead, every morning)
 
@@ -121,12 +123,15 @@ Read the draft's first answer before you write:
   the person's words, what they should check. For Needs you: "Needs you wasn't checked for this page: open Needs you to see what's
   waiting on you."
 
-**Start from the starter page.** The draft's `page` is the skill's starter front page (`templates/front-page.html`, or
-`front-page-quiet.html` on a quiet day): a newspaper front page with your header, band and dateline already in. It works in light and
-dark, and its parts are marked for Cards. Keep its style. Put this location's paper name in the masthead, then fill each part marked
-`data-fill` with today's words and remove its `data-fill`, or delete the part. Give the header a title and summary. Its sample words
-(a café's morning) are there to show the shape; `write` refuses a page that still has any of them. Or
-write a page of your own. Any front page, the starter or yours, must:
+**Start from the starter page and keep its semantic layout.** The draft's `page` is the skill's starter front page (`templates/front-page.html`, or
+`front-page-quiet.html` on a quiet day): a clean daily briefing with your header, band and dateline already in. It works in light and
+dark, its semantic classes (`.mast`, `.band`, `.risk`, `.top`, `.rest`, `article[data-story]`, `.kicker`, `.standfirst`, `.more`,
+`aside`, `p[data-brief]`, `.quiet`) render natively in both Rigline (which strips embedded `<style>` and styles those exact classes)
+and Studio, and its parts are marked for Cards. Keep its `<style>` and semantic classes intact—do not invent custom CSS classes or
+inline `style=""` attributes. Put a neutral briefing title in the masthead (for example, "Daily Briefing" or "<Location> Daily
+Briefing", not a single project's name when multiple teams contribute), then fill each part marked `data-fill` with today's words and
+remove its `data-fill`, or delete the part. Give the header a title and summary. Its sample words are there to show the shape; `write`
+refuses a page that still has any of them. Any front page must:
 - **work in light and dark:** set no page colours (Studio's frame then follows the person's scheme), or set both (below);
 - **keep its band:** the line naming its 24 hours, marked `data-band`;
 - **mark its stories for Cards** (below), or, on a quiet day, its quiet line `data-quiet`.
@@ -135,7 +140,7 @@ write a page of your own. Any front page, the starter or yours, must:
 A morning whose draft couldn't read something (`couldntRead`) isn't a quiet day: mark the line that says what to check as a story,
 never `data-quiet`.
 
-Write the page the way an editor writes a front page:
+Write the page as a top-down daily briefing for someone overseeing many teams and projects:
 - **The band** comes filled in: the 24 hours it covers, and the day's figures counted from the team's own records (`figures`: the
   workstreams, the rigs and agents that finished work, the things finished, and what needs the person), with a line saying they're
   counted from this computer's own records for the band's hours. Keep them as they are.
@@ -143,9 +148,11 @@ Write the page the way an editor writes a front page:
   links a pull request too. Check each one before you count it (`gh pr view <link> --json state` says `MERGED`; a release link opens its
   release), then add the figure to the band's list in the same form: `<li><b>46</b>pull requests merged</li>`, `<li><b>1</b>release shipped</li>`.
   Leave out what you can't check. A `+` after a number means the read stopped at its limit: there were at least that many.
-- **On a busy day:** under the band, one "At risk" line naming every at-risk workstream, worst first, each linked to its journal. Then up to three stories that carry the news, each one or two sentences linked to its journal or post. A story's headline links to its workstream's journal too, so a reader can tap it to go down a level. Then a line for each other workstream.
-- **On a quiet day:** write less. The band, one line on how the day went, and one line per workstream, about one screen.
-- **What's waiting on someone** goes in the sentence where it matters, as a link to that item in Needs you: "Payments needs one call from Dana: whether gift cards can be refunded." There's no list of waiting items on the page; the band counts them. Needs you itself is live, so an old page's link opens an item already marked Answered.
+- **On a busy day:** under the band, one "At risk" banner (`p.risk[data-at-risk]`) naming every blocked or at-risk project/workstream, worst first, with plain top-down context and links. Then put the highest-impact update in `.top`'s lead `<article data-story data-lead>` beside `aside` (**In brief**, one crisp top-down line per smaller or quieter team/workstream). Put **every other active project or workstream with real news in its own `<article data-story>` card inside `.rest`** (up to 12 stories total; `.rest` renders as a responsive card grid in Rigline). Do not mash unrelated projects into one story.
+- **Inside every story card:** start with `.kicker` naming the **Project · Area** (or workstream), a plain `<h2>` headline linked to its journal or post, a `.standfirst` giving the 1-sentence top-down orientation (*"For <Project>, our <area/process> is..."*), 1–2 short `<p>` paragraphs (what moved, what is blocked or waiting—unpacking any prior decision in plain words with a parenthetical citation), and `.more` linking to the full journal or post. Use short `<p>` paragraphs rather than nested bullet lists inside front-page story cards.
+- **Skip redundant footer post lists:** delete `.foot` unless there is a short caveat (such as an unread team); readers already see every filed post in the sidebar and "Filed today" list.
+- **On a quiet day:** write less. The band, one line on how the day went, and what waits on the person (if anything).
+- **What's waiting on someone** goes in the sentence where it matters, with plain context and a link to that item in Needs you: "For Billing, refund automation waits on one call from Dana: whether gift cards can be refunded." There's no separate list of waiting items on the page; the band counts them. Needs you itself is live, so an old page's link opens an item already marked Answered.
 - **Mark the page for Cards** (below), so a reader can also see it as cards.
 
 Then `node …/digests.mjs write front-page <your page>`. It checks the marks the way Studio reads them and refuses, with every reason,
@@ -173,6 +180,8 @@ At most 12 stories and 30 briefs.
 
 ## How to write
 
+- **Top-down context first:** assume the reader oversees many independent teams and projects and reads cold. Anchor **Project / Product → Area or workflow → Current situation** before zooming into the specific change, failure, or question. Never start mid-thought with local shorthand ("the screen test failed on the 2nd try").
+- **Unpack references before citing them:** never drop a naked ticket number or prior decision ("per your decision in ticket #42"). State in plain words *what* that decision or artifact was and *why* it matters here, then cite it in parentheses with where it lives.
 - One sentence per line: what happened, not what was attempted. Link the work.
 - Mark every link in the words: `[words](mention:N)`, N counting the line's links from 1. The Press shows a link only where the words
   mark it, so `write` refuses a line that leaves one out.

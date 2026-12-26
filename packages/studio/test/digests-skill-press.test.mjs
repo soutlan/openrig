@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { sectionOf, nameOf, studioPost, loadPress, pressFolderOf, slugOf, hrefOf, linkWords, renderPost, postGaps, fileNext, filePage, readDay, draftJournal, draftFrontPage, band, needsOf, needsResult, waitingLines, studioGet, readNeeds, colourGaps, startPage, unfilled, STARTER_WORDS, starterWords, FRONT_WORDS as FRONT_NOTES, COLOUR_WORDS } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/press-pieces.mjs";
 import http from "node:http";
-import { reminder, podReminders, POST_RULES, leadOf, zoneOf, dayIn, codeFor, workstreamBody, workstreamVerb } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
+import { reminder, podReminders, POST_RULES, leadOf, zoneOf, dayIn, codeFor, workstreamBody, workstreamVerb, teamContextOf, draftTeam } from "../../daemon/assets/plugins/openrig-core/skills/digests/scripts/digests.mjs";
 
 const STUDIO_DIR = process.env.OPENRIG_STUDIO_UI_DIR || fileURLToPath(new URL("..", import.meta.url));
 const press = await loadPress(STUDIO_DIR);
@@ -423,15 +423,18 @@ test("the starter front page: the draft hands it over with its header and band i
   // As handed over, it's refused: its parts aren't filled yet.
   assert.match(filePage(dir, d.page, "front-page", press).invalid[0], /starter part marked data-fill/);
   // Filled: a title and summary in the header, the day's words in every part, each data-fill removed (the At risk line and the foot deleted).
-  const words = { "The Harbor Morning": "The Corner Morning", "New booking is live": "Checkout is live",
-    "Opening-hours questions halved": "Receipts work", "Four cafés on Monday": "Two shops on Monday",
-    "Putting the opening hours at the top of the FAQ": "Moving the receipts", "The menu page loads in half the time": "Docs moved on", "Nightly backups ran clean": "Backups are fine",
-    "The spring menu is ready": "The menu shipped", "the soup of the day": "a menu choice", "ND-0001": "ND-0101", "ND-0002": "ND-0102", "the last photo": "the photo" };
+  const words = { "Acme Daily Briefing": "Corner Daily Briefing", "Storefront checkout rollout finished across all regions": "Checkout is live",
+    "the new two-step flow replaced the legacy four-step form in every region": "Two shops switched over cleanly",
+    "moving operating hours to the top of the FAQ halved repetitive support tickets": "Receipts work cleanly now",
+    "catalog updates now finish in half the time": "Docs moved on", "Overnight database backups and restore checks ran clean": "Backups are fine",
+    "Billing month-end invoice package is built, waiting on one tax call": "Billing package ready",
+    "placing opening hours first in the FAQ cut repetitive tickets in half": "Moving the receipts",
+    "ND-0001": "ND-0101", "ND-0002": "ND-0102" };
   let filled = d.page.replace('"title":""', '"title":"Checkout is live"').replace('"summary":""', '"summary":"Payments shipped the new checkout."')
     .replace(/<p class="risk"[^]*?<\/p>/, "").replace(/<p class="foot"[^]*?<\/p>/, "").replaceAll(" data-fill", "");
   // Only the data-fill marks gone, the sample's words still in: refused, naming them.
   const half = filePage(tmp(), filled, "front-page", press);
-  assert.match(half.invalid[0], /still has the starter's words \("The Harbor Morning", "New booking is live in all 12 cafés"/);
+  assert.match(half.invalid[0], /still has the starter's words \("Acme Daily Briefing", "Storefront checkout rollout finished across all regions"/);
   for (const [from, to] of Object.entries(words)) filled = filled.replaceAll(from, to);
   const got = filePage(dir, filled, "front-page", press);
   assert.ok(got.file, (got.invalid ?? []).join(" | ")); assert.deepEqual(got.cards, { stories: 3, briefs: 3, lead: true, band: true });
@@ -439,7 +442,7 @@ test("the starter front page: the draft hands it over with its header and band i
   const qdir = tmp(), q = draftFrontPage(qdir, { date: DAY, author: "top-lead@demo", timeZone: "UTC" }, press);
   assert.ok(q.quiet && q.page.includes("data-quiet") && !q.page.includes("data-story"), "the quiet starter");
   // Its masthead named; its optional lines (what waits, when work picks up) deleted on a morning with neither.
-  const quiet = q.page.replace('"title":""', '"title":"A quiet day"').replace('<p class="plate" data-fill>The Harbor Morning</p>', '<p class="plate">The Corner Morning</p>')
+  const quiet = q.page.replace('"title":""', '"title":"A quiet day"').replace('<p class="plate" data-fill>Acme Daily Briefing</p>', '<p class="plate">Corner Daily Briefing</p>')
     .replace(/<p data-fill>[^]*?<\/p>/g, "").replace(/<ul data-fill>[^]*?<\/ul>/, "");
   const qgot = filePage(qdir, quiet, "front-page", press);
   assert.ok(qgot.file, (qgot.invalid ?? []).join(" | ")); assert.deepEqual(qgot.cards, { stories: 0, briefs: 0, lead: false, band: true });
@@ -456,12 +459,11 @@ test("the starter front page: the draft hands it over with its header and band i
   // A page already written today: no starter is handed over (a correction starts from the page itself).
   assert.equal(draftFrontPage(dir, { date: DAY, author: "top-lead@demo", timeZone: "America/Los_Angeles" }, press).page, undefined);
   // The starter's words, one of each kind left in a page of one's own: an attribute Cards reads, the kicker, a placeholder Needs you link.
-  for (const [left, want] of [[own.replace('data-summary="Payments shipped it."', 'data-summary="Nightly backups ran clean"'), "Nightly backups ran clean"],
-    [own.replace("<h2>Checkout is live</h2>", '<p class="plate">The Harbor Morning</p><h2>Checkout is live</h2>'), "The Harbor Morning"],
+  for (const [left, want] of [[own.replace('data-summary="Payments shipped it."', 'data-summary="Overnight database backups and restore checks ran clean"'), "Overnight database backups and restore checks ran clean"],
+    [own.replace("<h2>Checkout is live</h2>", '<p class="plate">Acme Daily Briefing</p><h2>Checkout is live</h2>'), "Acme Daily Briefing"],
     [own.replace("</article>", '<p><a href="/needs?ref=ND-0001">a decision</a></p></article>'), "ND-0001"]]) assert.match(filePage(tmp(), left, "front-page", press).invalid[0], new RegExp(`"${want.replace(/[.]/g, "\\.")}"`), want);
-  // A real page that happens to use the sample's plain words (a spring menu, a 15-minute slot, the last photo) is written: only whole
-  // sample sentences are refused.
-  assert.ok(filePage(tmp(), own.replace("<h2>Checkout is live</h2>", "<h2>The spring menu is ready</h2><p>15-minute slots wait on the last photo.</p>"), "front-page", press).file);
+  // A real page that happens to use ordinary words from the sample is still written: only whole sample sentences are refused.
+  assert.ok(filePage(tmp(), own.replace("<h2>Checkout is live</h2>", "<h2>Checkout rollout finished</h2><p>Month-end invoice checks passed.</p>"), "front-page", press).file);
   // Every starter word is in a template (the list and the templates move together), and the templates' placeholders are all listed.
   const both = ["front-page.html", "front-page-quiet.html"].map((t) => fs.readFileSync(new URL(`../../daemon/assets/plugins/openrig-core/skills/digests/templates/${t}`, import.meta.url), "utf8")).join("\n");
   for (const w of STARTER_WORDS) assert.ok(both.includes(w), w);
@@ -536,4 +538,44 @@ test("asking again to add a workstream that exists sends its own code, so Studio
   await workstreamVerb("add", "docs", { ...o, flags: { name: "Docs" } });
   assert.deepEqual(sent.map((b) => [b.id, b.code, b.by]), [["ops", "OPS", "advisor-lead@kernel"], ["docs", "DOCS", "advisor-lead@kernel"]]);
   assert.match(said[0], /Set up the Ops workstream \(ops, OPS\)/);
+});
+
+test("top-down post context renders above bullets, passes sectionOf, and catches agent-speak; teamContextOf gathers roster and row tags", { skip }, () => {
+  const ctx = "For Storefront's checkout modernization, the release pipeline is live in all regions and one follow-up waits on review.";
+  const md = renderPost(draft({ context: ctx }), { press, at: new Date(`${DAY}T05:00:00Z`) });
+  const parsed = press.parsePiece(`${DAY}/posts/app-team.md`, md, null);
+  assert.ok(parsed.ok, (parsed.reasons ?? []).join(" | "));
+  assert.match(parsed.piece.body, /^For Storefront's checkout modernization[^\n]+\n\n- Built checkout/);
+  // Multi-workstream post with context still keeps each workstream's ## section intact for journals.
+  const multi = renderPost(draft({ context: ctx, lines: [
+    { who: "a@demo", workstream: "launch", what: "Opened signups." },
+    { who: "b@demo", workstream: "billing", what: "Verified invoices." },
+  ] }), { press, streams: [{ id: "launch", name: "Launch" }, { id: "billing", name: "Billing" }] });
+  assert.equal(sectionOf(multi, "Launch"), "- Opened signups.");
+  assert.equal(sectionOf(multi, "Billing"), "- Verified invoices.");
+  // speakGaps also catches agent-speak in draft.context.
+  const bad = postGaps(draft({ context: "For Storefront, qitem-123 moved via handoff." }));
+  assert.equal(bad.length, 2);
+  assert.match(bad[0], /^The context has a row id/);
+  assert.match(bad[1], /^The context has 'handoff'/);
+  // teamContextOf extracts roster name/purpose and unique projects/missions/slices gracefully.
+  const run = (args) => {
+    if (args[0] === "roster") return { rosters: [{ id: "shop", name: "Storefront", purpose: "Build and release Storefront checkout" }] };
+    if (args[0] === "queue" && args[1] === "list") return [{ qitemId: "qitem-1", destinationSession: "b@shop", state: "done", tsUpdated: `${DAY}T04:00:00Z`, summary: "Shipped checkout", tags: ["project:storefront", "mission:checkout-v2", "slice:step-1"] }];
+    if (args[0] === "queue" && args[1] === "show") return { qitemId: "qitem-1", destinationSession: "b@shop", state: "done", tsUpdated: `${DAY}T04:00:00Z`, summary: "Shipped checkout", tags: ["project:storefront", "mission:checkout-v2", "slice:step-1"] };
+    return [];
+  };
+  const dt = draftTeam(run, { pod: "dev", date: DAY, seats: ["b@shop"], author: "b@shop" });
+  assert.equal(dt.lines[0].facts.project, "storefront");
+  assert.equal(dt.lines[0].facts.mission, "checkout-v2");
+  const tc = teamContextOf(run, { rig: "shop", pod: "dev", label: "Checkout Dev", lines: dt.lines });
+  assert.deepEqual(tc, {
+    rig: "shop", pod: "dev", label: "Checkout Dev",
+    roster: { name: "Storefront", purpose: "Build and release Storefront checkout" },
+    projects: ["storefront"], missions: ["checkout-v2"], slices: ["step-1"],
+  });
+  // Failing roster read never throws.
+  const tcFail = teamContextOf(() => { throw new Error("no roster"); }, { rig: "shop", pod: "dev", lines: dt.lines });
+  assert.equal(tcFail.roster, undefined);
+  assert.deepEqual(tcFail.missions, ["checkout-v2"]);
 });

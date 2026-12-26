@@ -38,6 +38,7 @@ export const BATCH_LIMIT = 5000;
 
 // The words a person reads. The agent writes every sentence; the draft only gathers what the records say.
 export const RULES = [
+  "Write top-down for a reader overseeing many independent teams: anchor Project / Product -> Area or workflow -> Current situation before zooming into the specific change or blocker. Never use insider shorthand or naked ticket/decision references — unpack what a prior decision was and why it applies, then cite it in parentheses.",
   "One sentence per line: what happened, not what was attempted. Link the work.",
   "No row ids, no 'qitem', no 'handoff', no agent-speak. Name agents by their short name ('builder', never its full address) and people by their name: never an address.",
   "Write for the person: what was done or made, in their words. No commit ids, test counts, flags or file paths, and no note about your own tools; what couldn't be read is said once, as what the person should check.",
@@ -45,8 +46,8 @@ export const RULES = [
   "Edition: Done / Next / At risk. At risk only when something really is. The headline is the most important thing that happened, in plain words; the standfirst is one sentence of context.",
 ];
 // A post's draft speaks the post's words (SKILL.md), not the old edition's headline and standfirst.
-export const POST_RULES = [...RULES.slice(0, 4),
-  "Give the post a title (the most important thing, in plain words) and a one-sentence summary. Mark every link in the words, like [the change](mention:1)."];
+export const POST_RULES = [...RULES.slice(0, 5),
+  "Fill `context` with 1-2 plain sentences orienting the reader top-down (using `teamContext`: which project/product this team works on, what area or process is active, and where things stand today). Give the post a title (the most important thing, in plain words) and a one-sentence summary. Mark every link in the words, like [the change](mention:1)."];
 
 // ---- where Studio is -------------------------------------------------------------------------------------------------------------
 /** The process's working folder, so a host started with relative paths (node server/host.mjs --config studio-ui.json) is found too. */
@@ -366,11 +367,12 @@ export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, unti
     // every line can link down to the work.
     const recordLinks = links.length;
     if (places && !links.length) add(studioLink.item(r.qitemId));
-    const slice = tagOf(r.tags, "slice"), net = netWords(r.summary);
+    const slice = tagOf(r.tags, "slice"), mission = tagOf(r.tags, "mission"), project = tagOf(r.tags, "project"), net = netWords(r.summary);
     const who = r.sent ? r.sourceSession : r.destinationSession;
     lines.push({ who, at: r.tsUpdated, what: "", workstream: reg.place ? reg.place(r).workstream : null, links,
       facts: { item: r.qitemId, summary: net ? net.summary : r.summary ?? null, ...(net ? { via: "network", ...(net.from ? { from: net.from } : { to: net.to }) } : {}),
-        ...(r.sent ? { sent: true } : {}), ...(checkRow(r) ? { check: true } : {}), state: r.state, closure: full.closureReason ?? null, resolution: full.resolution ?? null, slice,
+        ...(r.sent ? { sent: true } : {}), ...(checkRow(r) ? { check: true } : {}), state: r.state, closure: full.closureReason ?? null, resolution: full.resolution ?? null,
+        ...(project ? { project } : {}), ...(mission ? { mission } : {}), slice,
         // What was asked (the row's first line), what its agent said when it closed it, and evidence that isn't a link (a commit id).
         asked: firstLine(full.body ?? r.body, 240), said: firstLine(full.closingTransition?.transitionNote, 400),
         ...(closed ? {} : { progress, ...(unreadProgress.has(r.qitemId) ? { progressUnread: true } : {}) }),
@@ -392,7 +394,7 @@ export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, unti
   // What was listed is what was written: a row the full read shows was canceled is left out of both.
   if (counts) counts.listed = lines.length;
   // A brief draft keeps each listed item's facts to what a sentence needs: its summary, state, slice and how it closed.
-  if (brief > 0) for (const l of lines) { const f = l.facts; l.facts = { item: f.item, summary: f.summary, state: f.state, slice: f.slice, said: firstLine(f.said ?? f.resolution, 200),
+  if (brief > 0) for (const l of lines) { const f = l.facts; l.facts = { item: f.item, summary: f.summary, state: f.state, ...(f.project ? { project: f.project } : {}), ...(f.mission ? { mission: f.mission } : {}), slice: f.slice, said: firstLine(f.said ?? f.resolution, 200),
     ...Object.fromEntries(["via", "from", "to", "sent", "check", "count", "first", "outcomes"].filter((k) => f[k] !== undefined).map((k) => [k, f[k]])) }; }
   const notes = lines.length && reg.why ? [reg.why] : [];
   if (counts && counts.total > counts.listed) notes.push(`Only the ${counts.listed} most telling of the ${counts.total} items are listed (finished and handed-on work in a mission or slice first); counts covers them all. Say the rest as counts, never as a full list.`);
@@ -404,6 +406,26 @@ export function draftTeam(run, { pod, date, timeZone = "UTC", since = null, unti
   return { schema: SCHEMA, kind: "team", date, team: pod, author, lines, rules: RULES, ...(notes.length ? { notes } : {}),
     ...(previous ? { previous } : {}), ...(unread.length ? { unread } : {}), ...(counts ? { counts } : {}),
     ...(lines.length || unread.length || sentUnread ? {} : { empty: "No row closed or moved in this team on that day: there's no digest to write." }) };
+}
+
+/**
+ * Top-down project/team context gathered from records for `draft post`: rig/pod identity, roster name & purpose (if a roster exists
+ * for this rig), and unique projects/missions/slices touched by the draft's lines. Always best-effort: never throws or blocks a draft.
+ */
+export function teamContextOf(run, { rig = null, pod = null, label = null, lines = [] } = {}) {
+  let roster = null;
+  if (rig) {
+    try {
+      const got = run(["roster", "list", "--json"]);
+      const hit = list(got, "rosters", "items").find((x) => x && x.id === rig);
+      if (hit && (hit.name || hit.purpose)) roster = { ...(hit.name ? { name: String(hit.name).trim() } : {}), ...(hit.purpose ? { purpose: String(hit.purpose).trim() } : {}) };
+    } catch { /* roster optional */ }
+  }
+  const uniq = (k) => [...new Set((lines ?? []).map((l) => l?.facts?.[k]).filter((v) => typeof v === "string" && v.trim()))];
+  const projects = uniq("project"), missions = uniq("mission"), slices = uniq("slice");
+  const out = { ...(rig ? { rig } : {}), ...(pod ? { pod } : {}), ...(label ? { label } : {}), ...(roster ? { roster } : {}),
+    ...(projects.length ? { projects } : {}), ...(missions.length ? { missions } : {}), ...(slices.length ? { slices } : {}) };
+  return Object.keys(out).length ? out : null;
 }
 
 // ---- the editions folder -------------------------------------------------------------------------------------------------------
@@ -533,10 +555,10 @@ export function reminder({ kind, name, lead, me, folder, specDir, interval = 864
   const cmd = (kind === "post" ? `${S} draft post ${teamFlags(t ?? { pod: name })}${f}` : kind === "team" ? `${S} draft team --pod ${name}${f}`
     : kind === "journal" ? `${S} draft journal ${name}` : kind === "front-page" ? `${S} draft front-page${name ? ` --tz ${name}` : ""}` : `${S} draft edition ${name}${f}`) + g;
   const message = kind === "post"
-    ? `Write today's post for ${t ? teamWords(t) : name} in the Press (digests skill): ${cmd}, write each line's sentence from its facts and a title, then ${S} write post <your draft>${g}.`
+    ? `Write today's post for ${t ? teamWords(t) : name} in the Press (digests skill): ${cmd}, write each line's sentence from its facts, fill context top-down (Project -> Area/Workflow -> Current situation, unpacking any prior decision or ticket before citing it in parentheses) and a title, then ${S} write post <your draft>${g}.`
     : kind === "team" ? `Write today's team digest for ${name} (digests skill): ${cmd}, write each line's sentence from its facts, then ${S} write team <your draft>${g}.`
-    : kind === "journal" ? `Write today's ${name} journal in the Press (digests skill): ${cmd} gives your notes; write the page, then ${S} write journal <your page>${g}.`
-    : kind === "front-page" ? `Write today's front page in the Press (digests skill). Run ${cmd}, then write the page in your own words from the draft: the 24 hours since yesterday morning, ${hhmm(FRONT_AT)} to ${hhmm(FRONT_AT)} ${zoneWords(name)}, up to when you run it. If the draft says nothing happened, write the short quiet-day page (the skill says how): a morning with no page reads as broken. Then ${S} write front-page <your page>${g}.`
+    : kind === "journal" ? `Write today's ${name} journal in the Press (digests skill): ${cmd} gives your notes; write the page top-down using the Press semantic classes (.mast, .risk, .top/.rest, <article>, .kicker, <h2>, .standfirst, short <p>, .more), then ${S} write journal <your page>${g}.`
+    : kind === "front-page" ? `Write today's front page in the Press (digests skill). Run ${cmd}, then write the page in your own words from the draft: the 24 hours since yesterday morning, ${hhmm(FRONT_AT)} to ${hhmm(FRONT_AT)} ${zoneWords(name)}, up to when you run it. If the draft says nothing happened, write the short quiet-day page (the skill says how): a morning with no page reads as broken. Write top-down (Project -> Area/Workflow -> Situation, one <article data-story> card per active project/workstream in .rest) and keep the starter's semantic classes intact for Rigline/Studio. Then ${S} write front-page <your page>${g}.`
     : `Write today's ${name} edition from its teams' digests (digests skill): ${cmd}, write the stories, then ${S} write edition <your draft>${g}.`;
   // One file in specDir whatever the name holds: a time zone is Area/City, and its "/" made a folder that --register couldn't write.
   const spec = path.join(specDir, `${kind}-${String(t ? teamIdOf(t) : name || "location").replace(/[^\w.-]+/g, "-")}.yaml`);
@@ -978,7 +1000,8 @@ async function main(argv) {
       // This pod's post reminder stays at 05:00 in the owner's zone (a reminder registered at another time moves there on its next post).
       // Another rig's team: its reminder (naming it whole) reminds the writer, so the writer's own reminder for it is the one settled.
       try { if (p.me && (other || p.me === leadOf(p))) settlePost({ run: rigRun, update: (id, secs) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--json"]), pod: p.pod, lead: p.me, tz, now: nowMs, ...(other ? { rig, host } : {}) }); } catch { /* next time */ }
-      return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", ...rest, rules: POST_RULES, ...(label ? { label } : {}),
+      const tc = teamContextOf(run, { rig: rig ?? p.myRig ?? null, pod: p.pod === WHOLE_RIG ? null : p.pod, label, lines: rest.lines });
+      return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", context: "", ...(tc ? { teamContext: tc } : {}), ...rest, rules: POST_RULES, ...(label ? { label } : {}),
         ...(other ? { rig } : {}), ...(host ? { host } : {}),
         // daily: this is the team's daily post and the window it covers; write post records it in Studio's data folder, so the next window starts there.
         ...(since != null ? { since: new Date(since).toISOString(), daily: { since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() } } : {}),

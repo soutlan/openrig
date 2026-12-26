@@ -60,11 +60,11 @@ export function figuresHtml(f, waiting = 0, hours = 24) {
 /** The starter's own sample sentences (in templates/), whole, so a real page's own words never match by chance: a page that still has
  *  one isn't filled, even with its data-fill gone. Cards reads
  *  data-title and data-summary, so a placeholder there would name a card. */
-export const STARTER_WORDS = Object.freeze(["The Harbor Morning",
-  "until the last photo is in", "New booking is live in all 12 cafés", "Four cafés on Monday, all twelve by Wednesday afternoon",
-  "Opening-hours questions halved once the hours led the FAQ", "The menu page loads in half the time", "Nightly backups ran clean",
-  "The spring menu is ready, bar one photo", "Putting the opening hours at the top of the FAQ", "Also filed overnight: two posts in Other posts",
-  "The cafés open again on Monday at 7:00 AM", "ND-0001", "ND-0002"]);
+export const STARTER_WORDS = Object.freeze(["Acme Daily Briefing",
+  "holding up month-end close", "Storefront checkout rollout finished across all regions", "the new two-step flow replaced the legacy four-step form in every region",
+  "moving operating hours to the top of the FAQ halved repetitive support tickets", "catalog updates now finish in half the time", "Overnight database backups and restore checks ran clean",
+  "Billing month-end invoice package is built, waiting on one tax call", "placing opening hours first in the FAQ cut repetitive tickets in half", "one partner feed could not be checked overnight",
+  "Scheduled runs resume on Monday at 7:00 AM", "ND-0001", "ND-0002"]);
 /** The starter's words left in a page. */
 export const starterWords = (/** @type {string} */ html) => STARTER_WORDS.filter((w) => String(html ?? "").includes(w));
 /** A template part still to fill (data-fill), left in a page. */
@@ -153,14 +153,17 @@ export function renderPost(draft, { press = null, at = new Date(), streams = nul
   else if (ws.length) head.push(`workstream: ${qlist(ws.slice(0, POST_STREAMS_MAX))}`);
   if (needs.length) head.push(`needs: ${qlist(needs)}`);
   head.push(`at: ${at.toISOString().replace(/\.\d{3}Z$/, "Z")}`, "---", "");
+  // Optional top-down orientation paragraph (Project -> Area/Process -> Where things stand), rendered above the bullets.
+  const ctx = String(draft.context ?? "").trim();
+  const lead = ctx ? `${ctx}\n\n` : "";
   const item = (l) => `- ${linkWords(String(l.what).trim(), l.links, press)}`;
-  if (whole || !ws.length) return head.join("\n") + lines.map(item).join("\n") + "\n";
+  if (whole || !ws.length) return head.join("\n") + lead + lines.map(item).join("\n") + "\n";
   // A section for each workstream the header lists (at most POST_STREAMS_MAX); any beyond go with the rest, so no section is left where no
   // journal looks for it.
   const listed = ws.slice(0, POST_STREAMS_MAX), rest = lines.filter((l) => !l.workstream || !listed.includes(l.workstream));
   const parts = [...listed.map((w) => [`## ${nameOf(w, streams)}`, ...lines.filter((l) => l.workstream === w).map(item)].join("\n")),
     ...(rest.length ? [[`## ${OTHER_WORK}`, ...rest.map(item)].join("\n")] : [])];
-  return head.join("\n") + parts.join("\n\n") + "\n";
+  return head.join("\n") + lead + parts.join("\n\n") + "\n";
 }
 
 /** What a post draft still lacks before it can be written (every reason), beyond the links its words leave unmarked. */
@@ -168,7 +171,7 @@ export function postGaps(draft) {
   const why = [];
   if (!String(draft.title ?? "").trim()) why.push("Give the post a title: the most important thing, in plain words.");
   if (!(draft.lines ?? []).some((l) => String(l.what ?? "").trim())) why.push("No line has its sentence yet: write each `what` (drop a line that isn't worth a reader's time).");
-  why.push(...speakGaps([["The title", draft.title], ["The summary", draft.summary], ...(draft.lines ?? []).map((l, i) => [`Line ${i + 1}`, l.what])]));
+  why.push(...speakGaps([["The title", draft.title], ["The summary", draft.summary], ["The context", draft.context], ...(draft.lines ?? []).map((l, i) => [`Line ${i + 1}`, l.what])]));
   return why;
 }
 
@@ -452,7 +455,7 @@ export function draftJournal(pressDir, { workstream, date, author, timeZone = "U
     links: { post: press.pieceLink({ date, kind: "post", slug: "<id>" }), needs: "/needs?ref=<ref>" },
     ...(broken.length ? { unreadable: broken } : {}),
     ...(mine.length || unfiled.length ? {} : { empty: "No post about this workstream today. A quiet day is a few lines, or no journal." }),
-    note: "These are your notes, not the page: the posts since yesterday morning, last night's included. Write the journal as the story of the workstream's day in your own words, with the header above at the top (fill title and summary; drewOn lists the posts it draws on, the day before's as <that day>/<id>: take out any you don't use; link each post you lean on in the words), then write journal <your page>. " + COLOUR_WORDS.rule };
+    note: "These are your notes, not the page: the posts since yesterday morning, last night's included. Write the journal top-down (Project/Workstream -> Area or workflow -> Current state -> What moved and what waits; unpack any prior decision or ticket before citing it in parentheses), with the header above at the top (fill title and summary; drewOn lists the posts it draws on, the day before's as <that day>/<id>: take out any you don't use; link each post you lean on in the words). Use the front page's semantic classes (.mast, .risk, .top/.rest, <article>, .kicker, <h2>, .standfirst, short <p>, .more) with no custom classes or inline styles, then write journal <your page>. " + COLOUR_WORDS.rule };
 }
 
 /** A day's hh:mm in a zone, as a UTC instant (ms), daylight saving included (the offset read at the instant itself, twice). */
@@ -491,7 +494,7 @@ export const FRONT_WORDS = Object.freeze({
   quiet: (/** @type {string} */ from, /** @type {string} */ to) => `Nothing happened since yesterday morning (no posts, journals, work finished since a team's last post or new waiting items between ${from} and ${to}). Write the short quiet-day page: ${QUIET_WORDS.howTo}`,
   // Work a team finished after its last daily post: no piece tells it yet, so the page does, from the team's own records.
   sinceLastPost: "sinceLastPost is work each team finished after its last daily post, read from the team's records: no post tells it yet. Write it as you would a post's stories, under the team's name (its label), as finished since its last post, each line linked down to the work (its links), as a post's lines are. Work a post in the band already links is left out, so it's told once, from that post. A team marked noPost writes no daily post: its lines are its work in the band, told the same way.",
-  startPage: "Start from `page`: the starter front page, with your header, band and dateline already in. Keep its style. Put this location's paper name in the masthead, then fill each part marked data-fill with today's words and remove its data-fill, or delete the part; give the header a title and summary. Or write your own page by the same rules: it works in light and dark, it keeps the band (data-band), and it marks its stories for Cards (data-story), or its quiet line (data-quiet) on a quiet day.",
+  startPage: "Start from `page`: the starter front page, with your header, band and dateline already in. Keep its <style> and semantic classes (.mast, .band, .risk, .top, .rest, article[data-story], .kicker, .standfirst, .more, aside, p[data-brief], .quiet) intact so native viewers like Rigline render it cleanly — never invent custom CSS classes or inline styles. Put a neutral briefing title in the masthead (e.g. 'Daily Briefing'), use one <article data-story> card per active project or workstream in .rest (up to 12; do not mash unrelated projects together), delete .foot unless there is a caveat, fill each data-fill top-down (Project -> Area/Process -> Situation) and remove its data-fill, or delete the part; give the header a title and summary.",
   couldnt: (/** @type {string} */ what) => `Couldn't read ${what}. That doesn't mean the day was quiet: write what you can, and say near the top, in the person's words, what they should check (for Needs you: "Needs you wasn't checked for this page: open Needs you to see what's waiting on you.").`,
 });
 
@@ -562,7 +565,7 @@ export function draftFrontPage(pressDir, { date, author, timeZone, open = [], ne
     links: { journal: press.pieceLink({ date, kind: "journal", slug: "<workstream>" }), post: press.pieceLink({ date, kind: "post", slug: "<id>" }), needs: "/needs?ref=<ref>" },
     ...(unreadable.length ? { unreadable } : {}),
     ...(late ? { later: `${late} piece(s) were written after this page's cutoff (after ${b.toWords}); they belong to tomorrow's front page.` } : {}),
-    note: `These are your notes, not the page: the band's pieces only (written within its 24 hours)${unposted.length ? `, and the work teams finished since their last post. ${FRONT_WORDS.sinceLastPost}` : "."} Write it as an editor writes a front page: the band's words above it; on a busy day one At risk line, then up to three stories, then a line per workstream; on a quiet day, less. Mark each story <article data-story data-title="…" data-summary="…" data-workstream="<ws>">, the lead story data-lead, the band data-band, the At risk line data-at-risk, each In brief item data-brief, the quiet line data-quiet (SKILL.md, "Marks for Cards"). Link a piece from the day before by its own link; drewOn lists only today's. ${COLOUR_WORDS.rule} ${page ? `${FRONT_WORDS.startPage} ` : ""}Then write front-page <your page>.` };
+    note: `These are your notes, not the page: the band's pieces only (written within its 24 hours)${unposted.length ? `, and the work teams finished since their last post. ${FRONT_WORDS.sinceLastPost}` : "."} Write it as a top-down daily briefing for someone overseeing many teams and projects: start every story and brief with Project -> Area/Workflow -> Current situation, and unpack any prior decision or ticket in plain words before citing it in parentheses. Keep the band's words above it; on a busy day put one At risk banner if anything is blocked, the lead story in .top beside In brief (aside), and one <article data-story> card per other active project or workstream in .rest (up to 12; use short <p> paragraphs inside cards, and delete .foot unless there is a caveat); on a quiet day, write less. Mark each story <article data-story data-title="…" data-summary="…" data-workstream="<ws>">, the lead story data-lead, the band data-band, the At risk line data-at-risk, each In brief item data-brief, the quiet line data-quiet (SKILL.md, "Marks for Cards"). Link a piece from the day before by its own link; drewOn lists only today's. ${COLOUR_WORDS.rule} ${page ? `${FRONT_WORDS.startPage} ` : ""}Then write front-page <your page>.` };
 }
 
 // ---- what's waiting on people (Needs you) ---------------------------------------------------------------------------------------
