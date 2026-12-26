@@ -310,6 +310,7 @@ nodesRoutes.get("/:logicalId", async (c) => {
     needsAttention: detailWithTerminalAndWork?.needsAttention,
     arbitratedNeedsInput: detailWithTerminalAndWork?.arbitratedNeedsInput,
     needsInputEvidence: detailWithTerminalAndWork?.needsInputEvidence,
+    activityState: detailWithTerminalAndWork?.activityState,
     agentActivity: detailWithTerminalAndWork?.agentActivity,
     terminalActive: detailWithTerminalAndWork?.terminalActive,
     // ARCH RULING 3a947fb1: serve the raw lastActivityAt fact on node-detail too
