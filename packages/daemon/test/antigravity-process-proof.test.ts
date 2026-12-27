@@ -62,6 +62,16 @@ describe("Antigravity foreground process proof (P1-4)", () => {
     expect(await proveAntigravityPaneProcess({ target: "%1", tmux, listProcesses })).toEqual({ ok: false, reason: "process_changed" });
   });
 
+  it("skips the secondary ps state probe when the primary process table already carries macOS states", async () => {
+    const readStates = vi.fn(async () => new Map([[1000, "Ss"], [1001, "S+"]]));
+    const rows = agyPane(STARTED);
+    rows[0]!.state = "Ss";
+    rows[1]!.state = "S+";
+    const proof = await proveAntigravityPaneProcess({ target: "%1", tmux, listProcesses: async () => rows, readStates });
+    expect(proof).toMatchObject({ ok: true, panePid: 1000, process: { pid: 1001, state: "S+" } });
+    expect(readStates).not.toHaveBeenCalled();
+  });
+
   it("uses the run state read separately where the process table has none (macOS)", async () => {
     const readStates = vi.fn(async () => new Map([[1000, "Ss"], [1001, "T+"]]));
     const listProcesses = async () => agyPane(STARTED, { state: null });

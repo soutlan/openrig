@@ -18,7 +18,7 @@ import { DeliveryGuardError, type GuardTarget, type SeatDeliveryGuard } from "./
 import type { SendOpts, SendResult } from "./session-transport.js";
 
 const PRE_INPUT_REFUSALS = new Set(["draft_input_busy", "draft_input_unknown", "draft_input_changed", "draft_wake_superseded", DRAFT_HELD_BEHIND_EARLIER, HELD_RETRY_NOT_ADMITTED,
-  "target_needs_input", "wait_for_idle_timeout", "target_activity_unknown", "target_runtime_unverified", "target_runtime_not_running", "target_runtime_conflict",
+  "target_needs_input", "wait_for_idle_timeout", "target_activity_unknown", "target_runtime_unverified", "target_runtime_probe_unavailable", "target_runtime_not_running", "target_runtime_conflict",
   "invalid_wait_for_idle", "invalid_dangerously_interact", "dangerously_interact_requires_reason", "prompt_override_audit_unavailable",
   "transport_unavailable", "session_missing", "tmux_unavailable"]);
 

@@ -342,6 +342,7 @@ export function transportRoutes(opts?: { bearerToken?: string | null }): Hono {
         target_runtime_conflict: 409,
         target_runtime_not_running: 409,
         target_runtime_unverified: 409,
+        target_runtime_probe_unavailable: 503,
         prompt_override_audit_unavailable: 500,
         submit_failed: 502,
         send_failed: 502,

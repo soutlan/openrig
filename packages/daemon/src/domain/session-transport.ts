@@ -24,6 +24,7 @@ import {
   inspectAntigravityComposerInput,
   verifyAntigravityForegroundProcess,
 } from "../adapters/antigravity-pane-classifier.js";
+import { isTransientAntigravityProbeReason } from "../adapters/antigravity-process-proof.js";
 import { antigravityOverrideCheck, antigravityPaneUnread, antigravityPaneVeto } from "./antigravity-delivery.js";
 import {
   composerContainsOwnedText,
@@ -3879,17 +3880,8 @@ export class SessionTransport {
     }
     const runtime = meta.runtime;
     if (runtime && runtime !== "terminal" && runtime !== "claude-code") {
-      const unverified = await this.unverifiedShellForeground(sessionName, runtime, meta.pane, meta.resumeToken, meta.rotation);
-      if (unverified) {
-        return { ok: false, failure: {
-          ok: false,
-          sessionName,
-          sent: false,
-          inputPhase: "not_reached",
-          reason: "target_runtime_unverified",
-          error: `Refused: '${sessionName}' reports ${unverified} as the foreground command, but OpenRig could not verify its expected ${runtime} agent in the bound pane. The agent may still be running behind a wrapper. No text was sent. Delivery depends on verifying the bound pane and its input-owning agent; a live process alone is insufficient. Check what is running in the pane with rig capture <session>; if the agent has exited to its shell, start it again before resending.${runtime === "codex" ? await this.codexRefusalDetail(sessionName, meta.pane, meta.resumeToken, meta.rotation) : ""}`,
-        } };
-      }
+      const refusal = await this.runtimeForegroundRefusal(sessionName, runtime, meta.pane, meta.resumeToken, meta.rotation);
+      if (refusal) return { ok: false, failure: refusal };
     }
     if (opts.force) {
       return { ok: false, failure: {
@@ -4192,18 +4184,9 @@ export class SessionTransport {
     // #142 — a shell label may be an idle shell or a managed launch wrapper.
     // Non-Claude runtimes retain their existing proof requirement. Claude ordinary
     // delivery applies its distinct uncertainty policy at the input boundary below.
-    const unverifiedShell = runtime && runtime !== "terminal" && runtime !== "claude-code"
-      ? await this.unverifiedShellForeground(sessionName, runtime, sessionMeta.pane, sessionMeta.resumeToken, sessionMeta.rotation) : null;
-    if (unverifiedShell) {
-      return observe({
-        ok: false,
-        sessionName,
-        sent: false,
-        inputPhase: "not_reached",
-        reason: "target_runtime_unverified",
-        error: `Refused: '${sessionName}' reports ${unverifiedShell} as the foreground command, but OpenRig could not verify its expected ${runtime} agent in the bound pane. The agent may still be running behind a wrapper. No text was sent. Delivery depends on verifying the bound pane and its input-owning agent; a live process alone is insufficient. Check what is running in the pane with rig capture <session>; if the agent has exited to its shell, start it again before resending.${runtime === "codex" ? await this.codexRefusalDetail(sessionName, sessionMeta.pane, sessionMeta.resumeToken, sessionMeta.rotation) : ""}`,
-      });
-    }
+    const runtimeRefusal = runtime && runtime !== "terminal" && runtime !== "claude-code"
+      ? await this.runtimeForegroundRefusal(sessionName, runtime, sessionMeta.pane, sessionMeta.resumeToken, sessionMeta.rotation) : null;
+    if (runtimeRefusal) return observe(runtimeRefusal);
 
     if (waitForIdleMs !== undefined) {
       if (opts?.force) {
@@ -5387,11 +5370,12 @@ export class SessionTransport {
     } catch { return unknown; }
   }
 
-  /** Shell label without positive native proof; not proof of an idle shell or stopped agent.
-   * Null when no shell label is observed, or the expected native process is verified. Antigravity is always proven:
-   * tmux names a suspended `agy` as the foreground command too. */
+  /** Classify foreground verification before sending to a non-Claude runtime.
+   * Returns `null` when verified (or no shell foreground on non-Antigravity runtimes),
+   * `{ kind: "probe_unavailable" }` for transient process-table/tmux probe failures under load, or
+   * `{ kind: "unverified" }` when the expected agent could not be proven as the foreground owner. */
   private async unverifiedShellForeground(sessionName: string, runtime: string, pane: string | null, resumeToken: string | null,
-    rotation: ClaudeResumeRotation | null = null): Promise<string | null> {
+    rotation: ClaudeResumeRotation | null = null): Promise<{ kind: "unverified"; command: string } | { kind: "probe_unavailable"; probeReason: string } | null> {
     let paneCommand: string | null;
     const readTarget = pane ?? sessionName;
     try {
@@ -5402,8 +5386,16 @@ export class SessionTransport {
     }
     if (runtime === "antigravity") {
       const verified = await verifyAntigravityForegroundProcess({ target: readTarget, tmux: this.tmuxAdapter, listProcesses: this.listProcesses });
-      if (verified.ok && await this.tmuxAdapter.getPanePid(readTarget).catch(() => null) === verified.panePid) return null;
-      return paneCommand?.replace(/^-/, "") || "an unreadable command";
+      if (verified.ok) {
+        const afterPanePid = await this.tmuxAdapter.getPanePid(readTarget).catch(() => null);
+        if (afterPanePid === verified.panePid) return null;
+        if (afterPanePid === null) return { kind: "probe_unavailable", probeReason: "pane_pid_unavailable" };
+        return { kind: "unverified", command: paneCommand?.replace(/^-/, "") || "an unreadable command" };
+      }
+      if (isTransientAntigravityProbeReason(verified.reason)) {
+        return { kind: "probe_unavailable", probeReason: verified.reason };
+      }
+      return { kind: "unverified", command: paneCommand?.replace(/^-/, "") || "an unreadable command" };
     }
     const nativeCodexHost = runtime === "codex" && (this.tmuxAdapter.isNativeWindows || process.platform === "win32")
       && isWindowsShellHost(paneCommand ?? "");
@@ -5416,7 +5408,31 @@ export class SessionTransport {
         listProcesses: this.listProcesses, expectedToken: resumeToken, rotation });
       if (native && await this.tmuxAdapter.getPanePid(pane).catch(() => null) === native.panePid) return null;
     }
-    return paneCommand.replace(/^-/, "");
+    return { kind: "unverified", command: paneCommand.replace(/^-/, "") };
+  }
+
+  private async runtimeForegroundRefusal(sessionName: string, runtime: string, pane: string | null, resumeToken: string | null,
+    rotation: ClaudeResumeRotation | null = null): Promise<SendResult | null> {
+    const check = await this.unverifiedShellForeground(sessionName, runtime, pane, resumeToken, rotation);
+    if (!check) return null;
+    if (check.kind === "probe_unavailable") {
+      return {
+        ok: false,
+        sessionName,
+        sent: false,
+        inputPhase: "not_reached",
+        reason: "target_runtime_probe_unavailable",
+        error: `Refused: OpenRig could not complete the ${runtime} process verification probe for '${sessionName}' (${check.probeReason}). No text was sent. This is usually a transient process-table or tmux probe failure under load — retry sending shortly.`,
+      };
+    }
+    return {
+      ok: false,
+      sessionName,
+      sent: false,
+      inputPhase: "not_reached",
+      reason: "target_runtime_unverified",
+      error: `Refused: '${sessionName}' reports ${check.command} as the foreground command, but OpenRig could not verify its expected ${runtime} agent in the bound pane. The agent may still be running behind a wrapper. No text was sent. Delivery depends on verifying the bound pane and its input-owning agent; a live process alone is insufficient. Check what is running in the pane with rig capture <session>; if the agent has exited to its shell, start it again before resending.${runtime === "codex" ? await this.codexRefusalDetail(sessionName, pane, resumeToken, rotation) : ""}`,
+    };
   }
 
   /** #3484: why a Codex pane's proof failed, when the reason is that its process was started to resume an earlier

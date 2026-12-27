@@ -28,7 +28,7 @@ export interface NativeProcessRow {
   /** OS executable path, not argv[0], for otherwise unresolved Claude rows. */
   executablePath?: string;
   startedAt?: string;
-  /** The run state's letter, where it was read (Linux /proc); `Z` is a zombie. */
+  /** The run state (`Z` / `Z+` is a zombie), where read from Linux `/proc` or macOS/BSD `ps`. */
   state?: string;
 }
 
@@ -942,8 +942,8 @@ function candidatesMatching(rows: NativeProcessRow[], panePid: number, runtime: 
     const osExecutable = runtime === "claude-code" ? executableName(row.executableName ?? "") : row.executableName;
     if (row.pgid !== root.tpgid || row.tpgid !== root.tpgid) continue;
     // A zombie (an exited child nobody reaped) can't take input or run anything, and its argv is gone. Only a state read
-    // as `Z` excludes it: an unread state is no evidence.
-    if (row.state === "Z") continue;
+    // starting with `Z` excludes it: an unread state is no evidence.
+    if (row.state?.startsWith("Z")) continue;
     if (runtime === "claude-code" ? !claudeRow(row) : osExecutable !== executable) continue;
     // OS-named Codex with unreadable argv still competes for the foreground.
     // A readable argv[0] naming a different executable is positive contrary evidence.
@@ -1112,7 +1112,7 @@ export function nativeProcessIdentityChanged(previous: NativeProcessObservation,
   if (previous.process.startedAt && prior?.startedAt && previous.process.startedAt !== prior.startedAt) return true;
   // A still-present foreground process with unreadable proof may hide a parent
   // that the generic selector no longer recognises. Do not promote its child.
-  if (prior && prior.state !== "Z" && (!root?.tpgid || prior.pgid === undefined || prior.pgid === root.tpgid)) return false;
+  if (prior && !prior.state?.startsWith("Z") && (!root?.tpgid || prior.pgid === undefined || prior.pgid === root.tpgid)) return false;
   const candidates = runtime === "claude-code" ? nativeProcessCandidates(rows, panePid, runtime, selectedExecutable, scriptLaunch) : [];
   const current = runtime === "codex"
     ? selectNativeProcess(rows, panePid, undefined, false, "codex", undefined, undefined, undefined, true)

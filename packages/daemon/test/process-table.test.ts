@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readProcChildren, readProcessChildrenNow, readProcessTable, readProcessTableCensusNow, readProcTable, readProcessTableCensus, readProcCensus } from "../src/domain/process-table.js";
+import { parsePsTable, readProcChildren, readProcessChildrenNow, readProcessTable, readProcessTableCensusNow, readProcTable, readProcessTableCensus, readProcCensus } from "../src/domain/process-table.js";
 import * as processTable from "../src/domain/process-table.js";
 import { ProcessCensus } from "../src/domain/process-census.js";
 import { claudeCommandSessionToken, listNativeProcessesOrThrow, observeCodexPaneProcess, listNativeProcesses, processArgv, verifyClaudePaneProcess, observeClaudeDelivery, verifyCodexPaneProcess, verifyPaneIdleShell } from "../src/domain/native-process-lineage.js";
@@ -244,6 +244,29 @@ describe("readProcTable", () => {
     expect(zombie).toMatchObject({ state: "Z", command: "[codex] <defunct>" });
     expect((await verifyCodexPaneProcess({ target: "%1", tmux: { getPanePid: async () => 40 },
       expectedToken: token, requireResume: true }))?.process.pid).toBe(41);
+  });
+
+  it("parses macOS/BSD ps output with run state, spaced ucomm, and multi-char zombie/foreground flags", () => {
+    const stdout = [
+      "  PID  PPID  PGID TPGID STAT UCOMM            STARTED                      COMMAND",
+      "32851 32850 32851 33085 Ss   zsh              Sat Dec 26 19:10:02 2026     /bin/zsh -l",
+      "33085 32851 33085 33085 S+   agy              Sat Dec 26 19:10:05 2026     /Users/demo/.local/bin/agy",
+      "40100     1 40100     0 S    Slack Helper     Sat Dec 26 19:11:00 2026     /Applications/Slack.app/Slack Helper --type=renderer",
+      "40200 32851 33085 33085 Z+   codex            Sat Dec 26 19:12:00 2026     (codex)",
+    ].join("\n");
+    expect(parsePsTable(stdout)).toEqual([
+      { pid: 32851, ppid: 32850, pgid: 32851, tpgid: 33085, state: "Ss", executableName: "zsh", startedAt: "Sat Dec 26 19:10:02 2026", command: "/bin/zsh -l" },
+      { pid: 33085, ppid: 32851, pgid: 33085, tpgid: 33085, state: "S+", executableName: "agy", startedAt: "Sat Dec 26 19:10:05 2026", command: "/Users/demo/.local/bin/agy" },
+      { pid: 40100, ppid: 1, pgid: 40100, tpgid: 0, state: "S", executableName: "Slack Helper", startedAt: "Sat Dec 26 19:11:00 2026", command: "/Applications/Slack.app/Slack Helper --type=renderer" },
+      { pid: 40200, ppid: 32851, pgid: 33085, tpgid: 33085, state: "Z+", executableName: "codex", startedAt: "Sat Dec 26 19:12:00 2026", command: "(codex)" },
+    ]);
+  });
+
+  it.runIf(process.platform === "darwin")("reads this process's run state directly from macOS ps", async () => {
+    const rows = await readProcessTable();
+    const self = rows.find((row) => row.pid === process.pid);
+    expect(self).toBeDefined();
+    expect(self?.state).toMatch(/^[RSDIU]/);
   });
 
   it("rejects when there is no process table to read", async () => {
