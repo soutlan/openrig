@@ -65,9 +65,9 @@ import path from "node:path";
 
 export const MEDIA_TYPE = "application/openrig-press+json";
 export const MAX_BYTES = 1024 * 1024;
-export const LIMITS = Object.freeze({ title: 200, summary: 400, author: 120, drewOn: 200, needs: 60, workstreams: 12 });
+export const LIMITS = Object.freeze({ title: 200, summary: 400, kicker: 120, author: 120, drewOn: 200, needs: 60, workstreams: 12 });
 export const KINDS = Object.freeze(["front-page", "journal", "post"]);
-export const FIELDS = Object.freeze(["kind", "date", "author", "title", "summary", "workstream", "drewOn", "needs", "at"]);
+export const FIELDS = Object.freeze(["kind", "date", "author", "title", "summary", "kicker", "workstream", "drewOn", "needs", "at"]);
 export const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const DATE = /^\d{4}-\d{2}-\d{2}$/;
 export const SEAT = /^[A-Za-z0-9][\w.-]*@[A-Za-z0-9][\w.-]*$/;
@@ -250,6 +250,7 @@ export function checkHeader(h, where) {
   if (!(typeof h.author === "string" && h.author.length <= LIMITS.author && SEAT.test(h.author))) why.push("author must be the seat that wrote it (member@rig)");
   if (!oneLine(h.title, LIMITS.title)) why.push(`title must be one line of text, at most ${LIMITS.title} characters`);
   if (h.summary !== undefined && !(typeof h.summary === "string" && h.summary.length <= LIMITS.summary)) why.push(`summary must be text, at most ${LIMITS.summary} characters`);
+  if (h.kicker !== undefined && !oneLine(h.kicker, LIMITS.kicker)) why.push(`kicker must be one line of text, at most ${LIMITS.kicker} characters`);
   if (where.kind === "journal") {
     if (h.workstream === undefined) why.push("a journal names its workstream");
     else if (h.workstream !== where.slug) why.push(`workstream must be the journal's file name (${where.slug})`);
@@ -299,6 +300,7 @@ export function parsePiece(p, text, stat = null) {
   return { ok: true, piece: {
     kind: where.kind, date: where.date, slug: where.slug, rev: where.rev, rel: where.rel, file: where.file,
     author: h.author, title: h.title.trim(), summary: typeof h.summary === "string" && h.summary.trim() ? h.summary.trim() : null,
+    kicker: typeof h.kicker === "string" && h.kicker.trim() ? h.kicker.trim() : null,
     workstream: (Array.isArray(h.workstream) ? h.workstream[0] : h.workstream) ?? null, workstreams: Array.isArray(h.workstream) ? [...h.workstream] : h.workstream ? [h.workstream] : [],
     drewOn: h.drewOn ?? [], needs: h.needs ?? [], at, atFrom: h.at ? "header" : at ? "file" : null, size,
     body: where.kind === "post" ? hd.body : null,

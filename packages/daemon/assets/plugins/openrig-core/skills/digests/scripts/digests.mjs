@@ -47,7 +47,7 @@ export const RULES = [
 ];
 // A post's draft speaks the post's words (SKILL.md), not the old edition's headline and standfirst.
 export const POST_RULES = [...RULES.slice(0, 5),
-  "Fill `context` with 1-2 plain sentences orienting the reader top-down (using `teamContext`: which project/product this team works on, what area or process is active, and where things stand today). Give the post a title (the most important thing, in plain words) and a one-sentence summary. Mark every link in the words, like [the change](mention:1)."];
+  "Fill `kicker` with '<Project> · <Area>' in normal case (never all-caps, e.g. 'Storefront · Checkout') and `context` with 1-2 plain sentences orienting the reader top-down (using `teamContext`: which project/product this team works on, what area or process is active, and where things stand today). Give the post a title (the most important thing, in plain words) and a one-sentence summary. Mark every link in the words, like [the change](mention:1)."];
 
 // ---- where Studio is -------------------------------------------------------------------------------------------------------------
 /** The process's working folder, so a host started with relative paths (node server/host.mjs --config studio-ui.json) is found too. */
@@ -1001,7 +1001,7 @@ async function main(argv) {
       // Another rig's team: its reminder (naming it whole) reminds the writer, so the writer's own reminder for it is the one settled.
       try { if (p.me && (other || p.me === leadOf(p))) settlePost({ run: rigRun, update: (id, secs) => rigRun(["watchdog", "update", String(id), "--interval-seconds", String(secs), "--json"]), pod: p.pod, lead: p.me, tz, now: nowMs, ...(other ? { rig, host } : {}) }); } catch { /* next time */ }
       const tc = teamContextOf(run, { rig: rig ?? p.myRig ?? null, pod: p.pod === WHOLE_RIG ? null : p.pod, label, lines: rest.lines });
-      return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", context: "", ...(tc ? { teamContext: tc } : {}), ...rest, rules: POST_RULES, ...(label ? { label } : {}),
+      return say({ kind: "post", ...(frontPage ? { frontPage } : {}), id: teamId, title: "", summary: "", kicker: "", context: "", ...(tc ? { teamContext: tc } : {}), ...rest, rules: POST_RULES, ...(label ? { label } : {}),
         ...(other ? { rig } : {}), ...(host ? { host } : {}),
         // daily: this is the team's daily post and the window it covers; write post records it in Studio's data folder, so the next window starts there.
         ...(since != null ? { since: new Date(since).toISOString(), daily: { since: new Date(since).toISOString(), until: new Date(nowMs).toISOString() } } : {}),

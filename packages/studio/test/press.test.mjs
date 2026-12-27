@@ -113,7 +113,7 @@ test("the fields: kind and date match where the file is; author, title, summary,
   assert.equal(w({ ...J, at: "2026-12-03T06:30:00-08:00" }), "");
   // Every reason is listed, not only the first.
   assert.equal(checkHeader({ kind: "x", colour: 1 }, { kind: "post", date: "2026-12-03", slug: "t" }).length >= 4, true);
-  assert.deepEqual([...FIELDS], ["kind", "date", "author", "title", "summary", "workstream", "drewOn", "needs", "at"]);
+  assert.deepEqual([...FIELDS], ["kind", "date", "author", "title", "summary", "kicker", "workstream", "drewOn", "needs", "at"]);
 });
 
 test("parsePiece: a good page and post, the time from the header or else the file's, and the 1 MB cap (text or stat)", () => {

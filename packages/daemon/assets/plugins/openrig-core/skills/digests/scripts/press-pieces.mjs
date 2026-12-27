@@ -149,6 +149,7 @@ export function renderPost(draft, { press = null, at = new Date(), streams = nul
   const needs = press?.NEED_REF ? [...new Set(lines.flatMap((l) => (l.links ?? []).map((x) => String(x.target ?? ""))).filter((t) => press.NEED_REF.test(t)))] : [];
   const head = ["---", "kind: post", `date: ${draft.date}`, `author: ${draft.author}`, `title: ${q(String(draft.title ?? "").trim())}`];
   if (String(draft.summary ?? "").trim()) head.push(`summary: ${q(String(draft.summary).trim())}`);
+  if (String(draft.kicker ?? "").trim()) head.push(`kicker: ${q(String(draft.kicker).trim())}`);
   if (whole) head.push(`workstream: ${ws[0]}`);
   else if (ws.length) head.push(`workstream: ${qlist(ws.slice(0, POST_STREAMS_MAX))}`);
   if (needs.length) head.push(`needs: ${qlist(needs)}`);
@@ -171,7 +172,7 @@ export function postGaps(draft) {
   const why = [];
   if (!String(draft.title ?? "").trim()) why.push("Give the post a title: the most important thing, in plain words.");
   if (!(draft.lines ?? []).some((l) => String(l.what ?? "").trim())) why.push("No line has its sentence yet: write each `what` (drop a line that isn't worth a reader's time).");
-  why.push(...speakGaps([["The title", draft.title], ["The summary", draft.summary], ["The context", draft.context], ...(draft.lines ?? []).map((l, i) => [`Line ${i + 1}`, l.what])]));
+  why.push(...speakGaps([["The title", draft.title], ["The summary", draft.summary], ["The kicker", draft.kicker], ["The context", draft.context], ...(draft.lines ?? []).map((l, i) => [`Line ${i + 1}`, l.what])]));
   return why;
 }
 
@@ -455,7 +456,7 @@ export function draftJournal(pressDir, { workstream, date, author, timeZone = "U
     links: { post: press.pieceLink({ date, kind: "post", slug: "<id>" }), needs: "/needs?ref=<ref>" },
     ...(broken.length ? { unreadable: broken } : {}),
     ...(mine.length || unfiled.length ? {} : { empty: "No post about this workstream today. A quiet day is a few lines, or no journal." }),
-    note: "These are your notes, not the page: the posts since yesterday morning, last night's included. Write the journal top-down (Project/Workstream -> Area or workflow -> Current state -> What moved and what waits; unpack any prior decision or ticket before citing it in parentheses), with the header above at the top (fill title and summary; drewOn lists the posts it draws on, the day before's as <that day>/<id>: take out any you don't use; link each post you lean on in the words). Use the front page's semantic classes (.mast, .risk, .top/.rest, <article>, .kicker, <h2>, .standfirst, short <p>, .more) with no custom classes or inline styles, then write journal <your page>. " + COLOUR_WORDS.rule };
+    note: "These are your notes, not the page: the posts since yesterday morning, last night's included. Write the journal top-down (Project/Workstream -> Area or workflow -> Current state -> What moved and what waits; unpack any prior decision or ticket before citing it in parentheses), with the header above at the top (fill title and summary; drewOn lists the posts it draws on, the day before's as <that day>/<id>: take out any you don't use; link each post you lean on in the words). Use the front page's semantic classes (.mast, .risk, .top/.rest, <article>, <h2> followed by .kicker in normal case, .standfirst, short <p>, .more) with no custom classes or inline styles, then write journal <your page>. " + COLOUR_WORDS.rule };
 }
 
 /** A day's hh:mm in a zone, as a UTC instant (ms), daylight saving included (the offset read at the instant itself, twice). */

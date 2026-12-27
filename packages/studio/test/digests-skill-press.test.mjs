@@ -540,12 +540,17 @@ test("asking again to add a workstream that exists sends its own code, so Studio
   assert.match(said[0], /Set up the Ops workstream \(ops, OPS\)/);
 });
 
-test("top-down post context renders above bullets, passes sectionOf, and catches agent-speak; teamContextOf gathers roster and row tags", { skip }, () => {
+test("top-down post context and kicker render cleanly, pass parsePiece/sectionOf, and catch agent-speak; teamContextOf gathers roster and row tags", { skip }, () => {
   const ctx = "For Storefront's checkout modernization, the release pipeline is live in all regions and one follow-up waits on review.";
-  const md = renderPost(draft({ context: ctx }), { press, at: new Date(`${DAY}T05:00:00Z`) });
+  const md = renderPost(draft({ kicker: "Storefront · Checkout", context: ctx }), { press, at: new Date(`${DAY}T05:00:00Z`) });
   const parsed = press.parsePiece(`${DAY}/posts/app-team.md`, md, null);
   assert.ok(parsed.ok, (parsed.reasons ?? []).join(" | "));
+  assert.equal(parsed.piece.kicker, "Storefront · Checkout");
   assert.match(parsed.piece.body, /^For Storefront's checkout modernization[^\n]+\n\n- Built checkout/);
+  // Starter front-page template places p.kicker directly below h2 and avoids uppercase styling on .kicker.
+  const fpTpl = fs.readFileSync(new URL("../../daemon/assets/plugins/openrig-core/skills/digests/templates/front-page.html", import.meta.url), "utf8");
+  assert.match(fpTpl, /<h2><a[^>]+>Storefront checkout rollout finished across all regions<\/a><\/h2>\s*<p class="kicker">Storefront · Checkout<\/p>/);
+  assert.doesNotMatch(fpTpl, /\.kicker\s*\{[^}]*text-transform:\s*uppercase/i);
   // Multi-workstream post with context still keeps each workstream's ## section intact for journals.
   const multi = renderPost(draft({ context: ctx, lines: [
     { who: "a@demo", workstream: "launch", what: "Opened signups." },
@@ -553,11 +558,12 @@ test("top-down post context renders above bullets, passes sectionOf, and catches
   ] }), { press, streams: [{ id: "launch", name: "Launch" }, { id: "billing", name: "Billing" }] });
   assert.equal(sectionOf(multi, "Launch"), "- Opened signups.");
   assert.equal(sectionOf(multi, "Billing"), "- Verified invoices.");
-  // speakGaps also catches agent-speak in draft.context.
-  const bad = postGaps(draft({ context: "For Storefront, qitem-123 moved via handoff." }));
-  assert.equal(bad.length, 2);
-  assert.match(bad[0], /^The context has a row id/);
-  assert.match(bad[1], /^The context has 'handoff'/);
+  // speakGaps also catches agent-speak in draft.context and draft.kicker.
+  const bad = postGaps(draft({ kicker: "Storefront · qitem-9", context: "For Storefront, qitem-123 moved via handoff." }));
+  assert.equal(bad.length, 3);
+  assert.match(bad[0], /^The kicker has a row id/);
+  assert.match(bad[1], /^The context has a row id/);
+  assert.match(bad[2], /^The context has 'handoff'/);
   // teamContextOf extracts roster name/purpose and unique projects/missions/slices gracefully.
   const run = (args) => {
     if (args[0] === "roster") return { rosters: [{ id: "shop", name: "Storefront", purpose: "Build and release Storefront checkout" }] };
