@@ -188,9 +188,10 @@ describe("Antigravity delivery never types into a draft or a card", () => {
       ["pane_pid_unavailable", () => { panePid = null; }],
       ...(process.platform !== "win32"
         ? [["agy_state_unreadable", () => {
-            // An unpopulated state on a non-existent PID triggers fallback `ps` returning no state row -> agy_state_unreadable.
-            panePid = 999998;
-            processes = () => agyPane("2026-12-25T10:00:00.000Z", { shellPid: 999998, agyPid: 999999, state: null });
+            // Unpopulated states on impossible POSIX PIDs (> Linux PID_MAX_LIMIT 4194304 and macOS PID_MAX 99999)
+            // deterministically cause fallback `ps` to return no state row -> agy_state_unreadable.
+            panePid = 2_147_483_646;
+            processes = () => agyPane("2026-12-25T10:00:00.000Z", { shellPid: 2_147_483_646, agyPid: 2_147_483_647, state: null });
           }] as const]
         : []),
     ])("classifies transient %s probe failures as target_runtime_probe_unavailable (retryable, not 'behind a wrapper')", async (probeReason, setup) => {
