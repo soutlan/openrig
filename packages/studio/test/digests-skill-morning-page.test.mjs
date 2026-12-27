@@ -245,7 +245,7 @@ test("draft post covers the work since the end of the team's last daily post; wr
   assert.deepEqual(d.lines.map((l) => l.facts.item), ["row-between", "row-after"]);
   // The lead finishes it and writes it: the window it covered is recorded in Studio's data folder, so the next window starts there.
   const inPress = filesUnder(pressDir);
-  fs.writeFileSync(out, JSON.stringify({ ...d, title: "Two things shipped", summary: "The shop finished two things.", lines: d.lines.map((l) => ({ ...l, what: "Finished [it](mention:1)." })) }));
+  fs.writeFileSync(out, JSON.stringify({ ...d, title: "Two things shipped", summary: "The shop finished two things.", context: "For Storefront, the shop team builds checkout updates.", lines: d.lines.map((l) => ({ ...l, what: "Finished [it](mention:1)." })) }));
   await run$(process.execPath, [script, "write", "post", out, ...where], { env: rig.env });
   const next = unpostedSince(pressDir, { team: "shop", now: Date.now(), timeZone: "UTC", records }, press);
   assert.deepEqual([next.since, next.from], [Date.parse(d.daily.until), "daily"]);

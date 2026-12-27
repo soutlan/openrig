@@ -171,6 +171,7 @@ export function renderPost(draft, { press = null, at = new Date(), streams = nul
 export function postGaps(draft) {
   const why = [];
   if (!String(draft.title ?? "").trim()) why.push("Give the post a title: the most important thing, in plain words.");
+  if (draft.daily && !draft.quiet && !String(draft.context ?? "").trim()) why.push("Fill `context` with 1-2 plain sentences orienting the reader top-down (Project -> Area or workflow -> Where things stand today).");
   if (!(draft.lines ?? []).some((l) => String(l.what ?? "").trim())) why.push("No line has its sentence yet: write each `what` (drop a line that isn't worth a reader's time).");
   why.push(...speakGaps([["The title", draft.title], ["The summary", draft.summary], ["The kicker", draft.kicker], ["The context", draft.context], ...(draft.lines ?? []).map((l, i) => [`Line ${i + 1}`, l.what])]));
   return why;

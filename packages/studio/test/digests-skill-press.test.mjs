@@ -59,6 +59,12 @@ test("a finished post renders as Markdown with only the Press fields, and Studio
 test("a post with no title or no sentence isn't ready, with every reason", () => {
   const why = postGaps(draft({ title: " ", lines: [{ what: "" }] }));
   assert.equal(why.length, 2);
+  // A daily post with work must fill `context`; quiet daily posts and ad-hoc posts stay accepted without it.
+  const dailyMissing = postGaps(draft({ daily: { since: `${DAY}T00:00:00Z`, until: `${DAY}T05:00:00Z` }, context: "  " }));
+  assert.equal(dailyMissing.length, 1);
+  assert.match(dailyMissing[0], /Fill `context`/);
+  assert.deepEqual(postGaps(draft({ daily: { since: `${DAY}T00:00:00Z`, until: `${DAY}T05:00:00Z` }, context: "For Storefront, checkout is live." })), []);
+  assert.deepEqual(postGaps(draft({ daily: { since: `${DAY}T00:00:00Z`, until: `${DAY}T05:00:00Z` }, quiet: "Nothing moved." })), []);
 });
 
 test("a post or page with a row id, 'qitem' or 'handoff' isn't written, naming where", { skip }, () => {
