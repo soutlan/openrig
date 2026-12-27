@@ -113,9 +113,27 @@ export type AntigravityPaneProof =
       reason: AntigravityProcessRejection | "agy_state_unreadable" | "pane_pid_unavailable" | "process_table_unavailable" | "pane_pid_changed" | "process_changed";
     };
 
-/** The process table carries run states on Linux only (macOS's `ps` listing isn't asked for them): read them for `pids`. */
+export type AntigravityTransientProbeReason =
+  | "agy_state_unreadable"
+  | "pane_pid_unavailable"
+  | "process_table_unavailable";
+
+const TRANSIENT_PROBE_REASONS: ReadonlySet<string> = new Set<AntigravityTransientProbeReason>([
+  "agy_state_unreadable",
+  "pane_pid_unavailable",
+  "process_table_unavailable",
+]);
+
+/** Whether a failed Antigravity process proof reflects a transient probe failure (e.g. `ps` / tmux read timeout under
+ *  load) rather than positive evidence that `agy` is missing, backgrounded, or suspended. */
+export function isTransientAntigravityProbeReason(reason: string): reason is AntigravityTransientProbeReason {
+  return TRANSIENT_PROBE_REASONS.has(reason);
+}
+
+/** Fallback state reader used only when an injected/custom process lister omits `state`. Primary `/proc` (Linux) and
+ *  `ps` (macOS/BSD) reads already include `state`, so this spawns nothing on the normal path. */
 async function readProcessStates(pids: readonly number[]): Promise<Map<number, string>> {
-  const { stdout } = await execFileAsync("ps", ["-o", "pid=,state=", "-p", pids.join(",")], { encoding: "utf-8", timeout: 2_000 });
+  const { stdout } = await execFileAsync("ps", ["-o", "pid=,state=", "-p", pids.join(",")], { encoding: "utf-8", timeout: 5_000 });
   return new Map(stdout.split("\n").flatMap((line) => {
     const match = /^\s*(\d+)\s+(\S+)/.exec(line);
     return match ? [[Number(match[1]), match[2]!] as [number, string]] : [];

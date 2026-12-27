@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type Database from "better-sqlite3";
 import { classifyAntigravityPaneActivity, inspectAntigravityOverrideTarget } from "../src/adapters/antigravity-pane-classifier.js";
 import { AgentActivityStore } from "../src/domain/agent-activity-store.js";
+import { confirmedUnwrittenRetry } from "../src/domain/draft-aware-delivery.js";
 import type { NativeProcessRow } from "../src/domain/native-process-lineage.js";
 import { EventBus } from "../src/domain/event-bus.js";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -24,7 +25,8 @@ describe("Antigravity delivery never types into a draft or a card", () => {
   let keys: string[][];
   let transport: SessionTransport;
   let deliverDrafts: boolean;
-  let processes: () => NativeProcessRow[];
+  let processes: () => Promise<NativeProcessRow[]> | NativeProcessRow[];
+  let panePid: number | null;
 
   beforeEach(() => {
     db = createAllMigrationsTestDb();
@@ -44,6 +46,7 @@ describe("Antigravity delivery never types into a draft or a card", () => {
     pasted = [];
     keys = [];
     deliverDrafts = false;
+    panePid = 1000;
     processes = () => agyPane("2026-12-25T10:00:00.000Z");
     const target = { nodeId, session: SEAT, pane: "%1", occupant: "gen-1" };
     transport = new SessionTransport({
@@ -58,7 +61,7 @@ describe("Antigravity delivery never types into a draft or a card", () => {
         probeSession: async () => ({ state: "present" }),
         listSessions: async () => [{ name: SEAT, windows: 1, attached: false, created: "0" }],
         listPanes: async () => [{ id: "%1", active: true, width: 80, height: 24, command: "agy", pid: 1000 }],
-        getPanePid: async () => 1000,
+        getPanePid: async () => panePid,
         getPaneCommand: async () => "agy",
         isPaneInMode: async () => false,
         getPaneCursorPosition: async () => ({ x: 2, y: 2, width: 80, height: 24 }),
@@ -176,6 +179,35 @@ describe("Antigravity delivery never types into a draft or a card", () => {
       processes = rows;
       for (const opts of [undefined, { waitForIdleMs: 20 }, STEER]) {
         expect(await transport.send(SEAT, "queue wake", opts)).toMatchObject({ ok: false, sent: false, reason: "target_runtime_unverified" });
+      }
+      untouched();
+    });
+
+    it.each([
+      ["process_table_unavailable", () => { processes = () => Promise.reject(new Error("ps timed out")); }],
+      ["pane_pid_unavailable", () => { panePid = null; }],
+      ...(process.platform !== "win32"
+        ? [["agy_state_unreadable", () => {
+            // An unpopulated state on a non-existent PID triggers fallback `ps` returning no state row -> agy_state_unreadable.
+            panePid = 999998;
+            processes = () => agyPane("2026-12-25T10:00:00.000Z", { shellPid: 999998, agyPid: 999999, state: null });
+          }] as const]
+        : []),
+    ])("classifies transient %s probe failures as target_runtime_probe_unavailable (retryable, not 'behind a wrapper')", async (probeReason, setup) => {
+      hook("Stop", { fullyIdle: true });
+      setup();
+      for (const opts of [undefined, { waitForIdleMs: 20 }, STEER]) {
+        const result = await transport.send(SEAT, "queue wake", opts);
+        expect(result).toMatchObject({
+          ok: false,
+          sent: false,
+          inputPhase: "not_reached",
+          reason: "target_runtime_probe_unavailable",
+        });
+        expect(result.error).toContain(probeReason);
+        expect(result.error).not.toContain("behind a wrapper");
+        expect(result.error).not.toContain("exited to its shell");
+        expect(confirmedUnwrittenRetry(result)).toBe(true);
       }
       untouched();
     });
