@@ -1,3 +1,8 @@
+import {
+  parseCompactionThresholdKey, resolveCompactionThresholdSetting, coerceThreshold,
+  listCompactionThresholdOverrides, resolveCompactionThreshold,
+  type ThresholdContext, type Harness, type CompactionLimit,
+} from "../compaction-threshold-overrides.js";
 // User Settings v0 — daemon-side settings store.
 //
 // The CLI's @openrig/cli ConfigStore is the canonical write surface
@@ -656,7 +661,7 @@ function assertNoRemovedContextSetting(fileConfig: Record<string, unknown>): voi
 }
 
 // ── OPR.0.4.4.15 (guard G15-P1 fold, arch-endorsed) ─────────────────────────
-// ONE registered dynamic key CLASS — NOT a general dynamic-key mechanism:
+// A registered dynamic key class — NOT a general dynamic-key mechanism:
 // `feed.subscriptions.<hostId>.enabled` (boolean; the v1 per-host key set is
 // CLOSED to {enabled}). The closed-set discipline applies to the store's key
 // GRAMMAR: only this pattern is accepted beyond SETTINGS_VALID_KEYS; every
@@ -778,7 +783,7 @@ function setNestedValue(obj: Record<string, unknown>, parts: string[], value: un
   let current = obj;
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i]!;
-    if (!(part in current) || typeof current[part] !== "object" || current[part] === null) {
+    if (!Object.hasOwn(current, part) || Array.isArray(current[part]) || typeof current[part] !== "object" || current[part] === null) {
       current[part] = {};
     }
     current = current[part] as Record<string, unknown>;
@@ -1481,6 +1486,8 @@ function acceptedIntegerRange(key: SettingsValidKey, start: number): { min?: num
 
 /** Derived from coerceValue (the type), KEY_CONSTRAINTS (choices, format, range) and the key grammar (write route); no second list. */
 export function describeSettingKey(key: string): SettingKeyDescription {
+  const parsed = parseCompactionThresholdKey(key);
+  if (parsed) return { writeRoute: true, type: "integer", range: { min: 1, max: parsed.max } };
   if (parseFeedHostSubscriptionKey(key)) return { writeRoute: true, type: "boolean" };
   if (!isSettingsValidKey(key)) return { writeRoute: false };
   const fallback = getDefaultValue(key, "");
@@ -1503,6 +1510,7 @@ export function describeSettingKey(key: string): SettingKeyDescription {
  * shape via direct config.json read (without depending on the daemon).
  */
 export interface ClaudeCompactionPolicy {
+  limit?: CompactionLimit;
   /** Empty or absent keeps workspace-first preparation; read for each new attempt. */
   preparationRoot?: string;
   enabled: boolean;
@@ -1665,13 +1673,21 @@ export class SettingsStore {
    * Called per-poll by ContextMonitor so live edits to ~/.openrig/config.json
    * take effect within one polling interval without daemon restart.
    */
-  resolveClaudeCompactionPolicy(): ClaudeCompactionPolicy {
+  private thresholdPolicy(harness: Harness, context: ThresholdContext | undefined, config: Record<string, unknown>, root: string) {
+    const fallback = this.resolveOne(`policies.${harness}_compaction.threshold_percent`, config, root);
+    const fallbackPercent = fallback.value as number;
+    if (!context) return { thresholdPercent: fallbackPercent };
+    const limit = resolveCompactionThreshold({ ...context, config, harness, fallbackPercent, fallbackSource: fallback.source });
+    return { limit, thresholdPercent: limit.unit === "percent" ? limit.value : fallbackPercent };
+  }
+
+  resolveClaudeCompactionPolicy(context?: ThresholdContext): ClaudeCompactionPolicy {
     const fc = this.readConfigFile();
     const wr = this.resolveWorkspaceRootRaw(fc);
     return {
       preparationRoot: this.resolveOne("policies.claude_compaction.preparation_root", fc, wr).value as string,
       enabled: this.resolveOne("policies.claude_compaction.enabled", fc, wr).value as boolean,
-      thresholdPercent: this.resolveOne("policies.claude_compaction.threshold_percent", fc, wr).value as number,
+      ...this.thresholdPolicy("claude", context, fc, wr),
       preCompactInstruction: this.resolveOne("policies.claude_compaction.pre_compact_instruction", fc, wr).value as string,
       compactInstruction: this.resolveOne("policies.claude_compaction.compact_instruction", fc, wr).value as string,
       messageInline: this.resolveOne("policies.claude_compaction.message_inline", fc, wr).value as string,
@@ -1682,13 +1698,13 @@ export class SettingsStore {
   }
 
   /** Read the independent Codex pre-compaction preparation policy as a typed snapshot. */
-  resolveCodexCompactionPolicy(): CodexCompactionPolicy {
+  resolveCodexCompactionPolicy(context?: ThresholdContext): CodexCompactionPolicy & { limit?: CompactionLimit } {
     const fc = this.readConfigFile();
     const wr = this.resolveWorkspaceRootRaw(fc);
     return {
       preparationRoot: this.resolveOne("policies.codex_compaction.preparation_root", fc, wr).value as string,
       enabled: this.resolveOne("policies.codex_compaction.enabled", fc, wr).value as boolean,
-      thresholdPercent: this.resolveOne("policies.codex_compaction.threshold_percent", fc, wr).value as number,
+      ...this.thresholdPolicy("codex", context, fc, wr),
       preCompactInstruction: this.resolveOne("policies.codex_compaction.pre_compact_instruction", fc, wr).value as string,
       compactInstruction: this.resolveOne("policies.codex_compaction.compact_instruction", fc, wr).value as string,
       messageInline: this.resolveOne("policies.codex_compaction.message_inline", fc, wr).value as string,
@@ -1699,13 +1715,13 @@ export class SettingsStore {
   }
 
   /** Read the independent Antigravity auto-compaction policy as a typed snapshot. */
-  resolveAntigravityCompactionPolicy(): AntigravityCompactionPolicy {
+  resolveAntigravityCompactionPolicy(context?: ThresholdContext): AntigravityCompactionPolicy & { limit?: CompactionLimit } {
     const fc = this.readConfigFile();
     const wr = this.resolveWorkspaceRootRaw(fc);
     return {
       preparationRoot: this.resolveOne("policies.antigravity_compaction.preparation_root", fc, wr).value as string,
       enabled: this.resolveOne("policies.antigravity_compaction.enabled", fc, wr).value as boolean,
-      thresholdPercent: this.resolveOne("policies.antigravity_compaction.threshold_percent", fc, wr).value as number,
+      ...this.thresholdPolicy("antigravity", context, fc, wr),
       preCompactInstruction: this.resolveOne("policies.antigravity_compaction.pre_compact_instruction", fc, wr).value as string,
       compactInstruction: this.resolveOne("policies.antigravity_compaction.compact_instruction", fc, wr).value as string,
       messageInline: this.resolveOne("policies.antigravity_compaction.message_inline", fc, wr).value as string,
@@ -1802,20 +1818,28 @@ export class SettingsStore {
     }
   }
 
+  listCompactionThresholdOverrides() {
+    return listCompactionThresholdOverrides(this.readConfigFile());
+  }
+
+  resolveThresholdSetting(key: string) {
+    const parsed = parseCompactionThresholdKey(key);
+    return parsed && resolveCompactionThresholdSetting(this.readConfigFile(), parsed);
+  }
+
   set(key: string, value: string): void {
     const removedMessage = removedContextSettingMessage(key);
     if (removedMessage) throw new Error(removedMessage);
-    // OPR.0.4.4.15: the ONE registered dynamic class is accepted here;
-    // every OTHER unknown key keeps the reject-loud behavior below
-    // byte-for-byte.
+    const parsed = parseCompactionThresholdKey(key);
     const feedHost = parseFeedHostSubscriptionKey(key);
-    if (feedHost) {
-      const coercedDyn = coerceFeedHostSubscriptionValue(key, value);
+    if (parsed || feedHost) {
+      const parts = parsed ? parsed.path : ["feed", "subscriptions", feedHost!.hostId, "enabled"];
+      const coercedDyn = parsed ? coerceThreshold(parsed, value) : coerceFeedHostSubscriptionValue(key, value);
       const fcDyn = this.readConfigFile();
-      setNestedValue(fcDyn, ["feed", "subscriptions", feedHost.hostId, "enabled"], coercedDyn);
+      setNestedValue(fcDyn, parts, coercedDyn);
       mkdirSync(path.dirname(this.configPath), { recursive: true });
       this.writeConfig(JSON.stringify(fcDyn, null, 2) + "\n");
-      this.verifyPersisted(["feed", "subscriptions", feedHost.hostId, "enabled"], coercedDyn);
+      this.verifyPersisted(parts, coercedDyn);
       return;
     }
     if (!isSettingsValidKey(key)) {
@@ -1900,12 +1924,12 @@ export class SettingsStore {
       this.writeConfig(JSON.stringify(fcDyn, null, 2) + "\n");
       return;
     }
-    if (!isSettingsValidKey(key)) {
+    const parts = isSettingsValidKey(key) ? KEY_TO_PATH[key] : parseCompactionThresholdKey(key)?.path;
+    if (!parts) {
       throw new Error(`Unknown config key "${key}". Valid keys: ${SETTINGS_VALID_KEYS.join(", ")}`);
     }
     if (!existsSync(this.configPath)) return;
     const fc = this.readConfigFile();
-    const parts = KEY_TO_PATH[key];
     const parentParts = parts.slice(0, -1);
     const parent = getNestedValue(fc, parentParts) as Record<string, unknown> | undefined;
     if (parent && parts[parts.length - 1]! in parent) {

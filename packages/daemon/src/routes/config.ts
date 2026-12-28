@@ -1,3 +1,4 @@
+import { parseCompactionThresholdKey } from "../domain/compaction-threshold-overrides.js";
 // User Settings v0 — daemon HTTP route for the UI System drawer
 // Settings panel.
 //
@@ -75,7 +76,11 @@ export function configRoutes(opts: { home?: string } = {}): Hono {
     // OPR.0.4.4.15: dynamic-class enumeration rides ADDITIVELY beside the
     // static settings map (existing consumers of `settings` unaffected).
     try {
-      return c.json({ settings: store.resolveAllWithSource(), feedHostSubscriptions: store.listFeedHostSubscriptions() });
+      return c.json({
+        settings: store.resolveAllWithSource(),
+        feedHostSubscriptions: store.listFeedHostSubscriptions(),
+        compactionThresholds: store.listCompactionThresholdOverrides(),
+      });
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
     }
@@ -98,9 +103,7 @@ export function configRoutes(opts: { home?: string } = {}): Hono {
     const key = c.req.param("key");
     const removedMessage = removedContextSettingMessage(key);
     if (removedMessage) return c.json({ error: removedMessage, replacement: "context.root" }, 400);
-    // OPR.0.4.4.15: the ONE registered dynamic class resolves here; every
-    // other unknown key keeps the 400 below byte-for-byte.
-    const dynamic = store.resolveFeedHostSubscription(key);
+    const dynamic = store.resolveFeedHostSubscription(key) ?? store.resolveThresholdSetting(key);
     if (dynamic) return c.json(dynamic);
     if (!isSettingsValidKey(key)) {
       return c.json({ error: `Unknown config key '${key}'`, validKeys: SETTINGS_VALID_KEYS }, 400);
@@ -118,7 +121,7 @@ export function configRoutes(opts: { home?: string } = {}): Hono {
     const key = c.req.param("key");
     const removedMessage = removedContextSettingMessage(key);
     if (removedMessage) return c.json({ error: removedMessage, replacement: "context.root" }, 400);
-    const isDynamic = parseFeedHostSubscriptionKey(key) !== null;
+    const isDynamic = parseFeedHostSubscriptionKey(key) !== null || !!parseCompactionThresholdKey(key);
     if (!isDynamic && !isSettingsValidKey(key)) {
       return c.json({ error: `Unknown config key '${key}'`, validKeys: SETTINGS_VALID_KEYS }, 400);
     }
@@ -131,7 +134,7 @@ export function configRoutes(opts: { home?: string } = {}): Hono {
       // After the save, never inside its outcome: publishing reads the database to allocate a sequence
       // number, and a failure there must not turn a write that happened into a 400 the client retries.
       if (isBoundarySettingKey(key)) recordSettingsChange(c, key, "set");
-      return c.json({ ok: true, key, resolved: isDynamic ? store.resolveFeedHostSubscription(key) : store.resolveOne(key as never) });
+      return c.json({ ok: true, key, resolved: isDynamic ? store.resolveFeedHostSubscription(key) ?? store.resolveThresholdSetting(key) : store.resolveOne(key as never) });
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
     }
@@ -143,14 +146,14 @@ export function configRoutes(opts: { home?: string } = {}): Hono {
     const key = c.req.param("key");
     const removedMessage = removedContextSettingMessage(key);
     if (removedMessage) return c.json({ error: removedMessage, replacement: "context.root" }, 400);
-    const isDynamic = parseFeedHostSubscriptionKey(key) !== null;
+    const isDynamic = parseFeedHostSubscriptionKey(key) !== null || !!parseCompactionThresholdKey(key);
     if (!isDynamic && !isSettingsValidKey(key)) {
       return c.json({ error: `Unknown config key '${key}'`, validKeys: SETTINGS_VALID_KEYS }, 400);
     }
     try {
       store.reset(key);
       if (isBoundarySettingKey(key)) recordSettingsChange(c, key, "reset");
-      return c.json({ ok: true, key, resolved: isDynamic ? store.resolveFeedHostSubscription(key) : store.resolveOne(key as never) });
+      return c.json({ ok: true, key, resolved: isDynamic ? store.resolveFeedHostSubscription(key) ?? store.resolveThresholdSetting(key) : store.resolveOne(key as never) });
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
     }

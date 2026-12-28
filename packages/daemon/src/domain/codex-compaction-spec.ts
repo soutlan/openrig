@@ -155,6 +155,7 @@ export function buildCodexPreCompactPrepPrompt(input: {
   usedPercentage: number | null;
   sampledAt?: string | null;
   thresholdPercent: number;
+  tokenReason?: string;
   preCompactInstruction?: string | null;
   overflowCompactInstruction?: string | null;
   attemptId: string;
@@ -176,9 +177,9 @@ export function buildCodexPreCompactPrepPrompt(input: {
     ].filter(Boolean)
     : [
       "OpenRig Codex compaction preparation is now required.",
-      input.sampledAt
+      input.tokenReason ?? (input.sampledAt
         ? `Context usage reached ${input.usedPercentage ?? "unknown"}% of the active model's usable context window (sampled at ${input.sampledAt}; configured Codex threshold is ${input.thresholdPercent}%).`
-        : `Context usage reached ${input.usedPercentage ?? "unknown"}% of the active model's usable context window (configured Codex threshold is ${input.thresholdPercent}%).`,
+        : `Context usage reached ${input.usedPercentage ?? "unknown"}% of the active model's usable context window (configured Codex threshold is ${input.thresholdPercent}%).`),
     ];
 
   pieces.push(
@@ -281,7 +282,7 @@ export function createCodexCompactionRuntimeSpec(): CompactionRuntimeSpec {
   return {
     runtime: "codex",
     runtimeLabel: "Codex (codex)",
-    resolvePolicy: (settingsStore) => settingsStore.resolveCodexCompactionPolicy(),
+    resolvePolicy: (settingsStore, context) => settingsStore.resolveCodexCompactionPolicy(context),
     requireConversationIdForPreparation: true,
     buildMarker: ({ attemptId, sessionName, occupantGeneration, sessionId }) =>
       `<!-- openrig-compaction-complete ${JSON.stringify({

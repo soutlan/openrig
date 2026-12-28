@@ -1,3 +1,8 @@
+import {
+  parseCompactionThresholdKey, resolveCompactionThresholdSetting, coerceThreshold,
+  listCompactionThresholdOverrides, resolveCompactionThreshold,
+  type ThresholdContext, type Harness, type CompactionLimit, type ThresholdOverrides,
+} from "@openrig/daemon/compaction-threshold-overrides";
 import { readFileSync, mkdirSync, unlinkSync, existsSync, realpathSync } from "node:fs";
 import { isIP } from "node:net";
 import { writeTextAtomically } from "./atomic-text-write.js";
@@ -173,7 +178,7 @@ export interface RiggedConfig {
   // extra instruction file path for mission-specific reading lists.
   policies: {
     seatScale: { enabled: boolean; observe: boolean; idleThresholdMinutes: number; maxReapsPer24h: number; protectedRigs: string; optInRigs: string };
-    claudeCompaction: {
+    claudeCompaction: ThresholdOverrides & {
       preparationRoot: string;
       enabled: boolean;
       thresholdPercent: number;
@@ -184,8 +189,8 @@ export interface RiggedConfig {
       postRestoreAuditInstruction: string;
       liveConversationMaxDelayMinutes: number;
     };
-    codexCompaction: CodexCompactionPolicy;
-    antigravityCompaction: AntigravityCompactionPolicy;
+    codexCompaction: CodexCompactionPolicy & ThresholdOverrides;
+    antigravityCompaction: AntigravityCompactionPolicy & ThresholdOverrides;
     idleGateQitem: {
       scanIntervalSeconds: number;
       activeWakeIntervalSeconds: number;
@@ -1079,7 +1084,7 @@ function setNestedValue(obj: Record<string, unknown>, parts: string[], value: un
   let current = obj;
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i]!;
-    if (!(part in current) || typeof current[part] !== "object" || current[part] === null) {
+    if (!Object.hasOwn(current, part) || Array.isArray(current[part]) || typeof current[part] !== "object" || current[part] === null) {
       current[part] = {};
     }
     current = current[part] as Record<string, unknown>;
@@ -1644,7 +1649,7 @@ export class ConfigStore {
     const v = (key: ValidKey) =>
       this.resolveOne(key, fileConfig, workspaceRoot).value;
 
-    return {
+    const resolved: RiggedConfig = {
       daemon: {
         port: v("daemon.port") as number,
         host: v("daemon.host") as string,
@@ -1858,6 +1863,10 @@ export class ConfigStore {
         intake: v("stream.intake") as string,
       },
     };
+    for (const { key, value } of listCompactionThresholdOverrides(fileConfig)) {
+      setNestedValue(resolved as unknown as Record<string, unknown>, parseCompactionThresholdKey(key)!.path, value);
+    }
+    return resolved;
   }
 
   resolveTransport(fileConfig = this.readConfigFile()): RiggedConfig["transport"] {
@@ -1881,6 +1890,8 @@ export class ConfigStore {
    * default).
    */
   resolveWithSource(key: string): ResolvedSetting {
+    const threshold = this.resolveThresholdSetting(key);
+    if (threshold) return threshold;
     const removedMessage = removedContextSettingMessage(key);
     if (removedMessage) throw new Error(removedMessage);
     // OPR.0.4.4.15: dynamic class resolves file-or-default (no env in v1).
@@ -2013,19 +2024,34 @@ export class ConfigStore {
     return this.resolveWithSource(key).value;
   }
 
+  compactionResolver() {
+    const config = this.readConfigFile();
+    return (harness: Harness, context: ThresholdContext, fallbackPercent: number, fallbackSource: CompactionLimit["source"]) =>
+      resolveCompactionThreshold({ ...context, config, harness, fallbackPercent, fallbackSource });
+  }
+
+  listCompactionThresholdOverrides() {
+    return listCompactionThresholdOverrides(this.readConfigFile());
+  }
+
+  resolveThresholdSetting(key: string) {
+    const parsed = parseCompactionThresholdKey(key);
+    return parsed && resolveCompactionThresholdSetting(this.readConfigFile(), parsed);
+  }
+
   set(key: string, value: string): void {
     const removedMessage = removedContextSettingMessage(key);
     if (removedMessage) throw new Error(removedMessage);
-    // OPR.0.4.4.15: the registered dynamic class is accepted; every other
-    // unknown key keeps the reject-loud behavior below byte-for-byte.
+    const parsed = parseCompactionThresholdKey(key);
     const feedHost = parseFeedHostSubscriptionKey(key);
-    if (feedHost) {
-      const coercedDyn = coerceFeedHostSubscriptionValue(key, value);
+    if (parsed || feedHost) {
+      const parts = parsed ? parsed.path : ["feed", "subscriptions", feedHost!.hostId, "enabled"];
+      const coercedDyn = parsed ? coerceThreshold(parsed, value) : coerceFeedHostSubscriptionValue(key, value);
       const fcDyn = this.readConfigFile();
-      setNestedValue(fcDyn, ["feed", "subscriptions", feedHost.hostId, "enabled"], coercedDyn);
+      setNestedValue(fcDyn, parts, coercedDyn);
       mkdirSync(dirname(this.configPath), { recursive: true });
       this.writeConfig(JSON.stringify(fcDyn, null, 2) + "\n");
-      this.verifyPersisted(["feed", "subscriptions", feedHost.hostId, "enabled"], coercedDyn);
+      this.verifyPersisted(parts, coercedDyn);
       return;
     }
     if (!isValidKey(key)) {
@@ -2075,12 +2101,12 @@ export class ConfigStore {
       this.writeConfig(JSON.stringify(fcDyn, null, 2) + "\n");
       return;
     }
-    if (!isValidKey(key)) {
+    const parts = isValidKey(key) ? KEY_TO_PATH[key] : parseCompactionThresholdKey(key)?.path;
+    if (!parts) {
       throw new Error(`Unknown config key "${key}". Valid keys: ${VALID_KEYS.join(", ")}`);
     }
     if (!existsSync(this.configPath)) return;
     const fileConfig = this.readConfigFile();
-    const parts = KEY_TO_PATH[key];
     const parentParts = parts.slice(0, -1);
     const leaf = parts[parts.length - 1]!;
     const parent = getNestedValue(fileConfig, parentParts) as Record<string, unknown> | undefined;

@@ -335,6 +335,20 @@ describe("Codex pre-compaction preparation (ticket 010)", () => {
     return h;
   }
 
+  it("selects the active Codex model on each poll and retains limits after restart", async () => {
+    const h = setup({ codexEnabled: true });
+    const sample = { nodeId: h.codexNodeId, sessionName: h.codexSession, cwd: h.workspaceDir,
+      runtime: "codex", usedPercentage: 99, transcriptPath: h.rolloutPath, sessionId: h.conversationId };
+    h.settingsStore.set("policies.codex_compaction.models.model-a.threshold_tokens", "501");
+    h.settingsStore.set("policies.codex_compaction.models.model-b.threshold_tokens", "500");
+    const enforcer = h.recreateEnforcer();
+    expect(await enforcer.maybeAutoCompact({ ...sample, model: "model-a", usedTokens: 500 })).toMatchObject({ reason: "below_threshold" });
+    expect(await enforcer.maybeAutoCompact({ ...sample, model: "model-b", usedTokens: null })).toMatchObject({ reason: "no_usage_data" });
+    expect(h.sentTexts).toHaveLength(0);
+    await enforcer.maybeAutoCompact({ ...sample, model: "model-b", usedTokens: 500, usedPercentage: 2 });
+    expect(h.sentTexts[0]).toContain("500 tokens (limit 500 tokens, model scope, file)");
+  });
+
   it("defaults Codex compaction off with independent 85% threshold separate from Claude policy", async () => {
     const h = setup({ claudeEnabled: true, claudeThreshold: 70 });
     expect(h.settingsStore.resolveCodexCompactionPolicy()).toMatchObject({

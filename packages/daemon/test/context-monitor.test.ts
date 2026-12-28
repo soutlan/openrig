@@ -1,7 +1,7 @@
 import { ObservationPass } from "../src/domain/process-observation-pass.js";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import BetterSqlite3, { type Database } from "better-sqlite3";
-import { mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { RigRepository } from "../src/domain/rig-repository.js";
@@ -172,6 +172,39 @@ describe("ContextMonitor", () => {
     monitor = new ContextMonitor(db, store, undefined, enforcer);
     return Object.assign(send, { enforcer });
   }
+
+  it("uses the last Codex total and follows the newest observed model on each poll", async () => {
+    const { node, threadId } = seedCodexNode();
+    db.prepare("UPDATE nodes SET model = ? WHERE id = ?").run("declared", node.id);
+    writeCodexTokenCount(threadId);
+    const path = join(codexHomeDir, ".codex", "sessions", threadId + ".jsonl");
+    const count = JSON.parse(readFileSync(path, "utf8"));
+    count.payload.info.last_token_usage.total_tokens = 230001;
+    const maybeAutoCompact = vi.fn();
+    const poller = new ContextMonitor(db, store, undefined, { maybeAutoCompact } as unknown as ClaudeCompactionEnforcer);
+    for (const model of ["declared", "model-a", "model-b"]) {
+      const turn = model === "declared" ? "{" : JSON.stringify({ type: "turn_context", payload: { model } });
+      writeFileSync(path, turn + "\n" + JSON.stringify(count) + "\n");
+      await poller.pollOnce();
+      expect(maybeAutoCompact).toHaveBeenLastCalledWith(expect.objectContaining({ model, usedTokens: 230001 }));
+    }
+  });
+
+  it("reads Claude input tokens and the native model before applying the live limit", async () => {
+    const { sessionName } = seedClaudeNode();
+    const send = installRealCompactionEnforcer();
+    const settings = new SettingsStore(join(tmpDir, "settings.json"));
+    const path = join(tmpDir, "assistant.jsonl");
+    writeFileSync(path, JSON.stringify({ message: { role: "assistant", model: "model-a" } }));
+    writeSidecar(sessionName, { ...VALID_SIDECAR, transcript_path: path, sampled_at: new Date().toISOString() });
+    const key = "policies.claude_compaction.models.model-a.threshold_tokens";
+    settings.set(key, "120001");
+    await monitor.pollOnce();
+    expect(send).not.toHaveBeenCalled();
+    settings.set(key, "120000");
+    await monitor.pollOnce();
+    expect(send.mock.calls[0]?.[1]).toContain("120000 tokens (limit 120000 tokens, model scope, file)");
+  });
 
   it.each([-600_001, 1])("does not compact a high-usage sample with timestamp offset %s", async (offset) => {
     const now = Date.parse("2026-10-02T12:00:00Z");

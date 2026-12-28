@@ -20,7 +20,7 @@ import { SeatIdentityStore } from "./seat-identity-store.js";
 import { buildOrientedMap } from "./startup-proof.js";
 import { getLatestStartupFailedEvent, readPendingStartupContext } from "./startup-orchestrator.js";
 import type { RuntimeAdapter } from "./runtime-adapter.js";
-import type { ContextUsageStore } from "./context-usage-store.js";
+import { compactionBasisTokens, type ContextUsageStore } from "./context-usage-store.js";
 import type { TranscriptStore } from "./transcript-store.js";
 import type { AgentActivityStore } from "./agent-activity-store.js";
 import { claudeProviderFailureReason, isClaudeRateLimitHook } from "./provider/claude-interruption.js";
@@ -1774,7 +1774,8 @@ export function getNodeInventoryWithContext(
       : undefined;
     return attachAntigravityObservedFields(db, {
       ...e,
-      contextUsage: { ...usage, currentUsage: null },
+      contextUsage: { ...usage, currentUsage: null,
+        ...(usage.source === "codex_token_count_jsonl" ? { compactionTokens: compactionBasisTokens(usage) } : {}) },
       ...(transcriptIngest ? { transcriptIngest } : {}),
     }, contextUsageStore);
   });

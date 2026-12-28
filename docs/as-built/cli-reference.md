@@ -1170,7 +1170,10 @@ for input and receipt examples, rollback, and snapshot behavior.
 |---|---|---|
 | `rig compact-plan` | — | `--json`<br>`--rig <name>`<br>`--refresh`<br>`--threshold-tokens <n>`<br>`--threshold-percent <0-100>` |
 
-- Claude-only, read-only threshold triage. Pi support in `rig compact` does not extend this planner to Pi or OMP.
+- Read-only automatic limits for Claude, Codex and Antigravity. Candidate triage covers Claude.
+  See [compaction limits](../reference/agent-startup-guide.md#codex-compaction-and-sizing).
+  The Claude `thresholdRoom`, `codex.thresholdRoom` and `antigravity.thresholdRoom` entries include
+  `model`, `modelSource`, `effectiveThresholdTokens` and the resolved `limit` with its scope, source and key. Pi support in `rig compact` does not extend this planner to Pi or OMP.
 - `--threshold-tokens` and `--threshold-percent` set the plan's own candidate thresholds (the percentage applies when a seat's context window size is missing). They are not the automatic compaction setting: the output labels them as the plan's own and shows `policies.claude_compaction` (`enabled`, `threshold_percent`) separately, for comparison only, or says it couldn't be read.
 - `thresholdRoom` has one entry per Claude seat, built from the inventory's latest sample:
   - **The basis automatic compaction compares:** Claude's compaction figure on Claude Code 2.1.336+, else the full-window percentage.
@@ -1192,9 +1195,9 @@ for input and receipt examples, rollback, and snapshot behavior.
 Compaction semantics below were checked against omo 5.1.48 (engine senpi
 2026.10.25-2), the Pi fork used for the live probe; this does not claim general Pi
 support and does not revalidate the command inventory's older source snapshot. The
-command targets one Claude or Pi seat, independently of the automatic threshold.
-Claude retains its guided preparation/compact/restore/audit lifecycle. `--skip-map`
-affects only Claude and is accepted but ignored for Pi; `--cancel` rejects Pi with
+command targets one Claude, Codex, Antigravity or Pi seat independently of the automatic threshold.
+Claude retains its guided preparation/compact/restore/audit lifecycle. Codex and Antigravity use bare
+`/compact` for the native step. Pi accepts and ignores `--skip-map`. `--cancel` rejects Pi with
 `runtime_filter` (HTTP 422).
 
 For a Pi seat:
