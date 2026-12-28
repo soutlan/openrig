@@ -1,3 +1,4 @@
+export { compactionBasisTokens } from "./compaction-threshold-overrides.js";
 import type { AgentActivityStore } from "./agent-activity-store.js";
 import { settleClaudeCompactionAfter } from "./compaction-observations.js";
 import { physicalSessionName } from "./session-registry.js";
@@ -362,6 +363,8 @@ export class ContextUsageStore {
       availability: "known",
       reason: null,
       // An OMP seat's extension and Antigravity's statusLine collector write this same sidecar, tagged by source.
+      ...(isAntigravity && typeof raw.model?.id === "string" && raw.model.id.trim()
+        ? { compactionModel: raw.model.id } : {}),
       source: raw.source === "omp_extension" ? "omp_extension_json" : isAntigravity ? "antigravity_statusline_json" : "claude_statusline_json",
       usedPercentage: compactionRelative ? fullWindow : cw.used_percentage,
       remainingPercentage: !compactionRelative ? cw.remaining_percentage ?? null : fullWindow !== null ? 100 - fullWindow : null,

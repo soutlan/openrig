@@ -946,15 +946,35 @@ they do not prove a live Claude session's permission choices or compaction behav
 
 ### Codex compaction and sizing
 
-OpenRig's managed compaction is for Claude Code seats only, by design. That covers `rig compact`, the
-`policies.claude_compaction.*` automatic policy, and the watchdog jobs that the `managed-compaction` and
-`apprentice-handover` strategies create. A Codex seat compacts with Codex's own automatic compaction, and OpenRig
-leaves that to Codex.
+OpenRig has independent, opt-in automatic compaction policies for Claude Code, Codex and Antigravity.
+`rig compact <session>` requests a manual compaction independently of those limits. The
+`managed-compaction` and `apprentice-handover` strategies create separate watchdog jobs for Claude Code and Antigravity.
 
-- `rig compact <session>` refuses a Codex seat: "not a Claude (claude-code) seat".
-- `rig compact-plan` lists a Codex seat as skipped (`codex_not_managed_by_claude_compact_in_place`).
-- The automatic policy never acts on a Codex seat.
-- A Codex member with `compaction_strategy: managed-compaction` or `apprentice-handover` gets no watchdog jobs.
+Use `rig config set <key> <value>` with a harness name of `claude`, `codex` or `antigravity` in place of `<h>`.
+Enable the policy with `policies.<h>_compaction.enabled`. Each of these prefixes accepts either
+`threshold_tokens` (positive safe integer) or `threshold_percent` (integer from 1 through 100).
+
+| Scope | Prefix |
+|---|---|
+| Seat | `policies.<h>_compaction.seats.<session>.` |
+| Model | `policies.<h>_compaction.models.<modelId>.` |
+| Harness | `policies.<h>_compaction.` |
+
+For example, `rig config set policies.codex_compaction.models.model-a.1.threshold_tokens 150000`
+sets a limit for the literal model ID `model-a.1`. The next poll uses the saved settings without a restart.
+The observed model takes priority over the declared model. Seat settings win over model settings, then
+harness settings, then the built-in percentage. Within a scope tokens win over percent. The harness
+percentage still reads environment before file. Use `rig config reset <key>` to remove an override.
+
+Codex counts the last usage total, falling back to input plus available output. Claude and Antigravity
+count input tokens. A missing count cannot trigger a token policy. Percentage policies retain each
+runtime's existing basis, including Antigravity's native compaction ceiling.
+
+`rig compact-plan` shows each seat's model, effective threshold and source. Token limits are exact.
+Percentage conversions are estimates and show as unknown when the relevant window or ceiling is unavailable.
+Use `--json` for the policy keys and margin estimates. The candidate ranking remains specific to Claude.
+
+**Codex's own sizing.** The following settings control Codex independently of OpenRig's policy.
 
 **What Codex compacts at.** Codex describes `model_auto_compact_token_limit` as the "token threshold that triggers
 automatic history compaction (unset uses model defaults)". Its configuration reference does not say what those

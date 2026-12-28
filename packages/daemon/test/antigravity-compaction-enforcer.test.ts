@@ -459,6 +459,23 @@ describe("Antigravity compaction enforcer, ContextMonitor, routes, continuity ov
     return h;
   }
 
+  it("reloads Antigravity input-token overrides from the observed sidecar model", async () => {
+    const h = setup({ agyEnabled: true });
+    vi.spyOn(Date, "now").mockImplementation(() => h.getNow());
+    h.writeStatuslineSidecar({ totalInputTokens: 420_000, usedPercentage: 82 });
+    const path = h.usageStore.getSidecarPath(h.agySession);
+    const sample = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify({ ...sample, model: { id: "model-a.1" } }));
+    const key = "policies.antigravity_compaction.models.model-a.1.threshold_tokens";
+    const monitor = new ContextMonitor(h.db, h.usageStore, undefined, h.registry);
+    h.settingsStore.set(key, "420001");
+    await monitor.pollOnce();
+    expect(h.sentTexts).toHaveLength(0);
+    h.settingsStore.set(key, "420000");
+    await monitor.pollOnce();
+    expect(h.sentTexts[0]).toContain("420000 tokens (limit 420000 tokens, model scope, file)");
+  });
+
   it("triggers via ContextMonitor against compactionUsedPercentage (512k ceiling %, NOT full-window %), isolates policies, and writes zero rows to 205_compaction_readings", async () => {
     const h = setup({ claudeEnabled: true, claudeThreshold: 50, codexEnabled: true, codexThreshold: 50, agyEnabled: false, agyThreshold: 80 });
     vi.spyOn(Date, "now").mockImplementation(() => h.getNow());

@@ -106,6 +106,21 @@ describe("ClaudeCompactionEnforcer", () => {
     vi.restoreAllMocks();
   });
 
+  it("uses the current Claude token limit even when percentage points the other way", async () => {
+    const { transport, send } = makeSessionTransport();
+    const policy = { ...POLICY_ENABLED_AT_80, limit: { unit: "tokens", value: 500, scope: "seat",
+      source: "file", key: "policies.claude_compaction.seats.dev@team.threshold_tokens", target: "dev@team" } } as const;
+    const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(policy), transport);
+    const seat = { sessionName: "dev@team", runtime: "claude-code", sessionId: "conversation", usedPercentage: 99 };
+    expect(await enforcer.maybeAutoCompact({ ...seat, usedTokens: null })).toMatchObject({ reason: "no_usage_data" });
+    expect(await enforcer.maybeAutoCompact({ ...seat, usedTokens: 499 })).toMatchObject({ reason: "below_threshold" });
+    expect(send).not.toHaveBeenCalled();
+    await enforcer.maybeAutoCompact({ ...seat, usedTokens: 500, usedPercentage: 1 });
+    expect(send.mock.calls[0]?.[1]).toContain("500 tokens (limit 500 tokens, seat scope, file)");
+    expect(await enforcer.drainPendingPreparedCompact({ ...seat, lastUsedTokens: null, lastUsedPercentage: 99 }))
+      .toMatchObject({ triggered: false, reason: "no_usage_data" });
+  });
+
   it.each(["conversation-A", "conversation-B"])("a cancellation-only conversation signal cannot compact: %s", async sessionId => {
     const { transport, send } = makeSessionTransport();
     const enforcer = new ClaudeCompactionEnforcer(makeSettingsStore(POLICY_ENABLED_AT_80), transport);

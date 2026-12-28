@@ -143,6 +143,8 @@ export interface CompactSignal {
 export type CompactSignalSince = (sessionName: string, sinceMs: number, generation: string) => CompactSignal | null;
 
 export interface EnforcerInput {
+  model?: string | null;
+  usedTokens?: number | null;
   nodeId?: string;
   sessionName: string;
   /** Registered launch workspace, shared by the manual route and context monitor. */
@@ -242,7 +244,7 @@ export type EnforcerSkipReason =
 const DEFAULT_CLAUDE_COMPACTION_SPEC: CompactionRuntimeSpec = {
   runtime: "claude-code",
   runtimeLabel: "Claude (claude-code)",
-  resolvePolicy: (settingsStore) => settingsStore.resolveClaudeCompactionPolicy(),
+  resolvePolicy: (settingsStore, context) => settingsStore.resolveClaudeCompactionPolicy(context),
 };
 
 /** Out-of-contract thresholds (0, 101, NaN, a non-integer) are treated as disabled. */
@@ -311,6 +313,7 @@ function buildPreCompactPrepPrompt(input: {
   usedPercentage: number | null;
   sampledAt?: string | null;
   thresholdPercent: number;
+  tokenReason?: string;
   preCompactInstruction?: string | null;
   /** The policy's compaction instruction when it is too long for the /compact command. */
   overflowCompactInstruction?: string | null;
@@ -324,9 +327,9 @@ function buildPreCompactPrepPrompt(input: {
     ]
     : [
       "OpenRig automatic compaction preparation is now required.",
-      input.sampledAt
+      input.tokenReason ?? (input.sampledAt
         ? `Context usage was ${input.usedPercentage ?? "unknown"}% in the latest sample, taken at ${input.sampledAt}; configured compaction threshold is ${input.thresholdPercent}%.`
-        : `Current context usage is ${input.usedPercentage ?? "unknown"}%; configured compaction threshold is ${input.thresholdPercent}%.`,
+        : `Current context usage is ${input.usedPercentage ?? "unknown"}%; configured compaction threshold is ${input.thresholdPercent}%.`),
       `The ${AUTO_PREP_WAIT_MS_DEFAULT / 60_000}-minute ceiling starts after preparation delivery returns; completing the restore map and becoming idle must fit within it.`,
     ];
   pieces.push(
@@ -1328,8 +1331,15 @@ export class ClaudeCompactionEnforcer {
     return this.missingRecap.get(sessionName) ?? null;
   }
 
-  private resolvePolicy(): ClaudeCompactionPolicy {
-    return this.spec.resolvePolicy(this.settingsStore);
+  private resolvePolicy(context?: Pick<EnforcerInput, "sessionName" | "model">): ClaudeCompactionPolicy {
+    return this.spec.resolvePolicy(this.settingsStore, context);
+  }
+
+  private evaluateThreshold(input: Pick<EnforcerInput, "usedPercentage" | "usedTokens">, policy: ClaudeCompactionPolicy) {
+    const limit = policy.limit;
+    const used = limit?.unit === "tokens" ? input.usedTokens : input.usedPercentage;
+    if (used == null || !Number.isFinite(used) || used < 0) return null;
+    return used >= (limit?.value ?? policy.thresholdPercent);
   }
 
   private get firstPostCompactStage(): PendingPostCompactStage {
@@ -1348,9 +1358,9 @@ export class ClaudeCompactionEnforcer {
     const gated = await this.endedAttemptGate(input);
     // Every sampled poll of a supported seat, the gate's too: a seat at its context wall may wait at the gate on every poll.
     // An unsampled poll re-checks in drainPendingPreparedCompact.
-    if (input.runtime === this.spec.runtime && input.usedPercentage != null) await this.recheckHeldNotices(input.sessionName);
+    if (input.runtime === this.spec.runtime && (input.usedPercentage != null || input.usedTokens != null)) await this.recheckHeldNotices(input.sessionName);
     if (gated) return gated;
-    if (input.runtime === this.spec.runtime && input.usedPercentage != null) this.reseedIfOwed(input.sessionName);
+    if (input.runtime === this.spec.runtime && (input.usedPercentage != null || input.usedTokens != null)) this.reseedIfOwed(input.sessionName);
     const outcome = await this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input), () => this.observeAutoCompact(input));
     if (!outcome.triggered && outcome.reason === "early_native_compaction") {
       return this.withDeliveryGuard(input, () => this.maybeAutoCompactUnchecked(input), () => this.observeAutoCompact(input));
@@ -1366,12 +1376,12 @@ export class ClaudeCompactionEnforcer {
    *  occupant and conversation, the seat must read idle. Runs outside the delivery lease, as the manual path's idle wait. */
   private async endedAttemptGate(input: EnforcerInput): Promise<EnforcerOutcome | null> {
     const session = input.sessionName;
-    if (input.runtime !== this.spec.runtime || input.usedPercentage == null) return null;
+    if (input.runtime !== this.spec.runtime || (input.usedPercentage == null && input.usedTokens == null)) return null;
     this.recoverSeat(input);
     // The gate holds a fresh request, not the record of the one that ended: count it now, so a seat that doesn't read idle
     // again still opens its preparation notice (sends nothing; the guarded poll's own count is then a no-op).
     try {
-      const policy = this.resolvePolicy();
+      const policy = this.resolvePolicy(input);
       if (isValidThresholdPercent(policy.thresholdPercent)) await this.noteEndedPreparation(input, policy);
     } catch { /* the guarded poll counts it */ }
     const ended = this.lastEnded.get(session);
@@ -1385,8 +1395,8 @@ export class ClaudeCompactionEnforcer {
       }
     }
     let policy: ClaudeCompactionPolicy;
-    try { policy = this.resolvePolicy(); } catch { return null; }
-    if (!policy.enabled || !isValidThresholdPercent(policy.thresholdPercent) || input.usedPercentage < policy.thresholdPercent) return null;
+    try { policy = this.resolvePolicy(input); } catch { return null; }
+    if (!policy.enabled || !isValidThresholdPercent(policy.thresholdPercent) || this.evaluateThreshold(input, policy) !== true) return null;
     if (this.pendingPostCompactRestore.has(session)) return null;
     const attempt = this.pendingPreCompactPrep.get(session);
     if (this.lastEnded.has(session)) {
@@ -1585,7 +1595,7 @@ export class ClaudeCompactionEnforcer {
     };
     return this.withDeliveryGuard(unsampled, async () => {
       if (!unsampled.sessionId && fallbackSessionId) unsampled.sessionId = fallbackSessionId;
-      const policy = this.resolvePolicy();
+      const policy = this.resolvePolicy(input);
       if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
       return (await this.drainPendingStage(unsampled, policy)) ?? { triggered: false, reason: "no_pending_stage" };
     }, observe);
@@ -1597,6 +1607,7 @@ export class ClaudeCompactionEnforcer {
    *  while the daemon was down), never compacts (#2682). */
   async drainPendingPreparedCompact(input: Omit<EnforcerInput, "usedPercentage"> & {
     lastUsedPercentage?: number | null;
+    lastUsedTokens?: number | null;
     /** A rejected legacy sample may end another conversation's map, but cannot authorize any compaction. */
     conversationChangeOnly?: boolean;
     /** An owned hook may match the attempt, but a disagreement proves no conversation order. */
@@ -1623,8 +1634,8 @@ export class ClaudeCompactionEnforcer {
       const attempt = this.pendingPreCompactPrep.get(input.sessionName);
       if (input.runtime !== this.spec.runtime || attempt !== pending || attempt?.mode !== "automatic" || attempt.status !== "waiting"
         || attempt.delivery === "pending") return { triggered: false, reason: "no_pending_stage" };
-      const threshold = this.resolvePolicy().thresholdPercent;
-      if (!isValidThresholdPercent(threshold)) return { triggered: false, reason: "invalid_policy" };
+      const policy = this.resolvePolicy(input);
+      if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
       if (this.detectAndHandleEarlyNativeCompaction(input, attempt)) {
         return { triggered: false, reason: "no_pending_stage" };
       }
@@ -1639,7 +1650,11 @@ export class ClaudeCompactionEnforcer {
         || (!input.sessionId && !!attempt.sessionId && !!fallbackSessionId && fallbackSessionId !== attempt.sessionId);
       // Reconcile accepted identity even when a low-usage return keeps this attempt alive.
       const identityHeld = this.conversationIdentityHeld(input.conversationChangeOnly ? { ...input, sessionId: null } : input, contrary);
-      const dropped = !input.conversationChangeOnly && lastUsedPercentage != null && lastUsedPercentage < threshold;
+      const reached = this.evaluateThreshold({ usedPercentage: lastUsedPercentage ?? null, usedTokens: input.lastUsedTokens }, policy);
+      if (policy.limit?.unit === "tokens" && reached === null && !input.conversationChangeOnly) {
+        return { triggered: false, reason: "no_usage_data" };
+      }
+      const dropped = !input.conversationChangeOnly && reached === false;
       if (dropped && !attempt.compactInFlight && this.mapReady(attempt, false, input.sessionId)) {
         // A held map ends, as on a fresh dip. An attempt not held keeps its deadline (and a later fresh sample above may
         // still use its map), but a stale sample never compacts it.
@@ -1872,7 +1887,7 @@ export class ClaudeCompactionEnforcer {
         if (!isWriteCurrent()) throw new DeliveryGuardError("compaction_cancelled", "Managed compaction was cancelled or replaced; no further input is authorized.");
       },
       waitForIdleMs: this.postCompactSendWaitMs,
-      ...(input.usedPercentage == null || input.usedPercentage >= policy.thresholdPercent ? { readinessFromPaneOnly: true } : {}),
+      ...(this.evaluateThreshold(input, policy) !== false ? { readinessFromPaneOnly: true } : {}),
     };
     // GHOST-STAGE FIX (a) — gate the DRAIN by `enabled`. A disabled system drains NOTHING: the
     // legacy compaction-stage defect (operator-confirmed ruling 05c174e0) proved that draining a
@@ -2052,7 +2067,11 @@ export class ClaudeCompactionEnforcer {
   ): Promise<EnforcerOutcome> {
     // The width receipt records post-restore usage. Without a current sample there is none to
     // record, and a stale pre-compact figure would misreport the restore.
-    if (input.usedPercentage != null) {
+    // A token ceiling has no fixed percentage. Project it onto this same sample's
+    // percentage scale for the legacy width receipt only, never for triggering.
+    const bound = policy.limit?.unit !== "tokens" ? policy.thresholdPercent
+      : input.usedTokens && input.usedPercentage ? policy.limit.value * input.usedPercentage / input.usedTokens : null;
+    if (input.usedPercentage != null && bound != null) {
       await this.onPostRestoreComplete?.({
         sessionName: input.sessionName,
         occupantGeneration:
@@ -2060,7 +2079,7 @@ export class ClaudeCompactionEnforcer {
           this.resolveOccupantGeneration?.(input.sessionName) ??
           null,
         postRestoreUsedPercentage: input.usedPercentage,
-        saturationBoundPercentage: policy.thresholdPercent,
+        saturationBoundPercentage: bound,
       });
     }
     if (!isCurrent()) return { triggered: false, reason: "preparation_stopped" };
@@ -2081,7 +2100,7 @@ export class ClaudeCompactionEnforcer {
       doneAt + this.postCompactRestoreCooldownMs,
     );
     // A high sample may now finish the audit, but must not re-arm automatic compaction.
-    if (input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent) {
+    if (this.evaluateThreshold(input, policy) !== true) {
       this.triggeredAboveThreshold.delete(input.sessionName);
     }
     // OPR.0.4.3.14 — terminal manual-trigger stage (no-op for auto seats).
@@ -2186,8 +2205,8 @@ export class ClaudeCompactionEnforcer {
   /** Apply an accepted sample's identity and dip bookkeeping even while typing is paused. */
   private observeAutoCompact(input: EnforcerInput): EnforcerOutcome | undefined {
     if (input.runtime !== this.spec.runtime) return { triggered: false, reason: "runtime_filter" };
-    if (input.usedPercentage == null) return { triggered: false, reason: "no_usage_data" };
-    const policy = this.resolvePolicy();
+    if (input.usedPercentage == null && input.usedTokens == null) return { triggered: false, reason: "no_usage_data" };
+    const policy = this.resolvePolicy(input);
     if (!isValidThresholdPercent(policy.thresholdPercent)) return { triggered: false, reason: "invalid_policy" };
     // An owed restore takes precedence over usage bookkeeping, as in the writing phase.
     if (this.pendingPostCompactRestore.has(input.sessionName)) return this.observePendingStageIdentity(input);
@@ -2219,7 +2238,9 @@ export class ClaudeCompactionEnforcer {
     }
     // Identity and usage are independent: a matching low sample resolves its own live conflict too.
     const identityHeld = armed ? this.conversationIdentityHeld(input) : false;
-    if (input.usedPercentage < policy.thresholdPercent) {
+    const reached = this.evaluateThreshold(input, policy);
+    if (reached === null) return { triggered: false, reason: "no_usage_data" };
+    if (!reached) {
       this.triggeredAboveThreshold.delete(input.sessionName);
       this.endLiveConversationEpisode(input.sessionName);
       const preparation = this.pendingPreCompactPrep.get(input.sessionName);
@@ -2248,11 +2269,11 @@ export class ClaudeCompactionEnforcer {
     if (input.runtime !== this.spec.runtime) {
       return { triggered: false, reason: "runtime_filter" };
     }
-    if (input.usedPercentage == null) {
+    if (input.usedPercentage == null && input.usedTokens == null) {
       return { triggered: false, reason: "no_usage_data" };
     }
 
-    const policy = this.resolvePolicy();
+    const policy = this.resolvePolicy(input);
     // Defense in depth: the CLI + daemon set() paths reject invalid
     // threshold values, but a hand-edited ~/.openrig/config.json could
     // still inject 0, 101, NaN, or a non-integer. The enforcer treats
@@ -2269,6 +2290,9 @@ export class ClaudeCompactionEnforcer {
     // themselves exceed a low threshold; keep the same stage, authorization and idle gates.
     const drained = await this.drainPendingStage(input, policy);
     if (drained) return drained;
+    const reached = this.evaluateThreshold(input, policy);
+    if (reached === null) return { triggered: false, reason: "no_usage_data" };
+    if (!reached) return { triggered: false, reason: "below_threshold" };
     // No new automatic compaction while disabled. An already-owed stage above uses
     // drainPendingStage's existing operator-initiated manual exemption.
     if (!policy.enabled) {
@@ -2342,7 +2366,7 @@ export class ClaudeCompactionEnforcer {
     if (attempt.delivery === "pending" || !this.mapReady(attempt, false, input.sessionId)) return { triggered: false, reason: "preparation_pending" };
     // A held map that usage has outgrown retires; the next idle window prepares afresh (#2682).
     if (attempt.prepared && attempt.mapUsedPercentage !== undefined
-      && input.usedPercentage - attempt.mapUsedPercentage >= PREPARED_MAP_MAX_GROWTH_PERCENT) {
+      && input.usedPercentage != null && input.usedPercentage - attempt.mapUsedPercentage >= PREPARED_MAP_MAX_GROWTH_PERCENT) {
       this.stopPreparation(input.sessionName, "prepared_map_stale", attempt);
       return { triggered: false, reason: "preparation_stopped" };
     }
@@ -2645,7 +2669,7 @@ export class ClaudeCompactionEnforcer {
     const attemptId = randomUUID();
     this.restoreUptake.delete(input.sessionName); // a new attempt replaces the last one's uptake check
     this.noticeDebtEnded({ sessionName: input.sessionName, reason: "attempt_superseded", attemptId });
-    const policy = this.resolvePolicy();
+    const policy = this.resolvePolicy(input);
     const preparationRoot = policy.preparationRoot || null;
     const fallbackMapPath = path.join(this.openrigHome, "compaction", "preparation", sanitizeSessionKey(input.sessionName), attemptId, "RESTORE-MAP.md");
     const occupantGeneration = this.resolveOccupantGeneration?.(input.sessionName)
@@ -2820,7 +2844,7 @@ export class ClaudeCompactionEnforcer {
     attempt.sends++;
     // Mark waiting BEFORE the await: concurrent polls cannot replay an in-flight delivery.
     attempt.status = "waiting";
-    const policy = this.resolvePolicy();
+    const policy = this.resolvePolicy(input);
     // After an ended attempt (or for runtimes where sending into a running turn interrupts/redirects it),
     // the preparation request goes only to an idle seat with no pending permission prompt.
     const idleGate = attempt.afterEnded !== undefined
@@ -2838,12 +2862,16 @@ export class ClaudeCompactionEnforcer {
     try {
       const compose = this.spec.composeCompactCommand ?? composeManagedCompactCommand;
       const composed = compose({ compactInstruction: attempt.compactInstruction, mapPath: attempt.mapPath });
+      const limit = policy.limit;
+      const tokenReason = limit?.unit === "tokens"
+        ? `Context usage reached ${input.usedTokens} tokens (limit ${limit.value} tokens, ${limit.scope} scope, ${limit.source}).`
+        : undefined;
       const prepPrompt = this.spec.buildPrepPrompt
         ? this.spec.buildPrepPrompt({
           sessionName: input.sessionName,
           usedPercentage: input.usedPercentage ?? null,
           sampledAt: input.sampledAt ?? null,
-          thresholdPercent: policy.thresholdPercent,
+          thresholdPercent: policy.thresholdPercent, tokenReason,
           preCompactInstruction: policy.preCompactInstruction,
           overflowCompactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
           attemptId: attempt.attemptId,
@@ -2857,7 +2885,7 @@ export class ClaudeCompactionEnforcer {
         })
         : buildPreCompactPrepPrompt({
           overflowCompactInstruction: composed.instructionInCommand ? null : attempt.compactInstruction,
-          usedPercentage: input.usedPercentage ?? null, sampledAt: input.sampledAt ?? null, thresholdPercent: policy.thresholdPercent,
+          usedPercentage: input.usedPercentage ?? null, sampledAt: input.sampledAt ?? null, thresholdPercent: policy.thresholdPercent, tokenReason,
           preCompactInstruction: policy.preCompactInstruction, preparation: attempt, constructedAt: this.now(),
         });
       const send = () => this.sessionTransport.send(input.sessionName, prepPrompt, {
@@ -3875,7 +3903,7 @@ export class ClaudeCompactionEnforcer {
     const ended = r.phase === "ended";
     const delivery = r.delivery === "not_sent" || (r.delivery === "pending" && !ended) ? "open"
       : r.delivery === "delivered" && (!ended || r.reason === "preparation_incomplete") ? "open" : "interrupted";
-    const interrupted = this.pendingPreCompactPrep.get(input.sessionName)?.cancelled || !policy.enabled || input.usedPercentage == null || input.usedPercentage < policy.thresholdPercent
+    const interrupted = this.pendingPreCompactPrep.get(input.sessionName)?.cancelled || !policy.enabled || this.evaluateThreshold(input, policy) !== true
       || r.mode !== "automatic" || generation === null || generation !== r.occupantGeneration
       || (r.sessionId && input.sessionId && r.sessionId !== input.sessionId)
       || delivery === "interrupted" || r.prepared || r.belowSince !== undefined || r.compactSending || r.uncertainCompact

@@ -1,5 +1,5 @@
 import { Command } from "commander";
-import { ConfigStore, ENV_MAP, VALID_KEYS, ignoredOriginEntries, type ResolvedSetting, type ValidKey } from "../config-store.js";
+import { ConfigStore, ENV_MAP, ignoredOriginEntries, type ResolvedSetting, type ValidKey } from "../config-store.js";
 import { initWorkspaceCommand } from "./config-init-workspace.js";
 import { readOpenRigUrl } from "../openrig-compat.js";
 import { DAEMON_RESTART_HINT } from "../daemon-restart-hint.js";
@@ -9,8 +9,12 @@ function formatRow(key: string, value: unknown): string {
   return `${key.padEnd(28)} ${value}${hint}`;
 }
 
-function summarizeSettings(store: ConfigStore): Record<ValidKey, ResolvedSetting> {
-  return store.resolveAllWithSource();
+function summarizeSettings(store: ConfigStore): Record<string, ResolvedSetting> {
+  const all: Record<string, ResolvedSetting> = store.resolveAllWithSource();
+  for (const { key, value } of store.listCompactionThresholdOverrides()) {
+    all[key] = { value, source: "file", defaultValue: "" };
+  }
+  return all;
 }
 
 interface ContextPressureFallbackInfo {
@@ -142,6 +146,9 @@ Keys:
   runtime.readiness_timeout_seconds
                          harness readiness window for new seats and handover successors (1–600; default 30)
   workflow.*             exception_routing (orchestrator | human_only — the maturity-dial host default)
+  policies.<h>_compaction.threshold_tokens  positive integer, h = claude, codex or antigravity
+  policies.<h>_compaction.{models.<id>|seats.<session>}.{threshold_tokens|threshold_percent}
+                         seat > model > harness, tokens before percent at each scope. Reset to inherit.
   policies.claude_compaction.*
                          enabled, threshold_percent, compact_instruction,
                          message_inline, message_file_path
@@ -236,8 +243,8 @@ Precedence: CLI flag > environment variable > config file > default`)
           if (opts.json) {
             console.log(JSON.stringify(all, null, 2));
           } else {
-            for (const key of VALID_KEYS) {
-              const r = all[key];
+            for (const key of Object.keys(all)) {
+              const r = all[key]!;
               console.log(formatRow(key, `${r.value}  (source: ${r.source})`));
             }
           }
@@ -250,8 +257,8 @@ Precedence: CLI flag > environment variable > config file > default`)
           console.log(JSON.stringify(config, null, 2));
         } else {
           const all = summarizeSettings(store);
-          for (const key of VALID_KEYS) {
-            const r = all[key];
+          for (const key of Object.keys(all)) {
+            const r = all[key]!;
             console.log(formatRow(key, `${r.value}  (source: ${r.source})`));
           }
         }
@@ -344,6 +351,7 @@ Precedence: CLI flag > environment variable > config file > default`)
           } else {
             console.log(resolved.source === "env"
               ? `${key} file override cleared; effective value ${resolved.value} (source: env; default: ${resolved.defaultValue}).`
+              : store.resolveThresholdSetting(key) ? `${key} cleared. The next applicable limit takes effect on the next poll.`
               : `${key} reset to default (${resolved.value}).`);
           }
         } else {

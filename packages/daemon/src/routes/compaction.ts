@@ -5,7 +5,7 @@ import { shellQuote } from "../adapters/shell-quote.js";
 import type Database from "better-sqlite3";
 import type { ClaudeCompactionEnforcer, ManualCompactionOutcome } from "../domain/claude-compaction-enforcer.js";
 import type { CompactionEnforcerRegistry } from "../domain/compaction-enforcer-registry.js";
-import { compactionBasisPercentage, type ContextUsageStore } from "../domain/context-usage-store.js";
+import { compactionBasisTokens, compactionBasisPercentage, type ContextUsageStore } from "../domain/context-usage-store.js";
 import type { SessionTransport } from "../domain/session-transport.js";
 import type { PiCompactionService } from "../domain/pi-compaction-service.js";
 import { authBearerTokenMiddleware } from "../middleware/auth-bearer-token.js";
@@ -163,6 +163,7 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
     const usage = usageStore.getForNode(row.node_id, sessionName);
     const input = {
       nodeId: row.node_id, sessionName, runtime: row.runtime, cwd: row.cwd,
+      model: row.model, usedTokens: usage.availability === "known" ? compactionBasisTokens(usage) : null,
       usedPercentage: usage.availability === "known" ? compactionBasisPercentage(usage) : null,
       transcriptPath: usage.transcriptPath, sessionId: usage.sessionId,
     };
@@ -322,15 +323,15 @@ export function compactionRoutes(opts?: { bearerToken?: string | null; home?: st
 }
 
 /** The node behind a session's latest row: its id, runtime and launch workspace. */
-function latestSeatNode(db: Database.Database, sessionName: string): { node_id: string; runtime: string | null; cwd: string | null } | undefined {
+function latestSeatNode(db: Database.Database, sessionName: string): { node_id: string; runtime: string | null; cwd: string | null; model: string | null } | undefined {
   return db.prepare(`
-    SELECT n.id AS node_id, n.runtime AS runtime, n.cwd AS cwd
+    SELECT n.id AS node_id, n.runtime AS runtime, n.cwd AS cwd, n.model AS model
     FROM sessions s
     JOIN nodes n ON s.node_id = n.id
     WHERE s.session_name = ?
     ORDER BY s.id DESC
     LIMIT 1
-  `).get(sessionName) as { node_id: string; runtime: string | null; cwd: string | null } | undefined;
+  `).get(sessionName) as { node_id: string; runtime: string | null; cwd: string | null; model: string | null } | undefined;
 }
 
 function resolveSeatNode(db: Database.Database, session: string) {

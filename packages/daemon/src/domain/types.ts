@@ -2017,6 +2017,10 @@ export type StatusLineDecision = {
 };
 
 export interface ContextUsage {
+  /** Compact inventory projection without the raw usage blob. */
+  compactionTokens?: number | null;
+  /** Native model on this accepted sidecar sample, never persisted across occupants. */
+  compactionModel?: string;
   availability: ContextAvailability;
   reason: ContextUnknownReason | null;
   // "pi_usage_entries" is Pi's OWN persisted usage (fed by the runner's posted

@@ -312,6 +312,7 @@ export function buildAntigravityPreCompactPrepPrompt(input: {
   usedPercentage: number | null;
   sampledAt?: string | null;
   thresholdPercent: number;
+  tokenReason?: string;
   preCompactInstruction?: string | null;
   overflowCompactInstruction?: string | null;
   attemptId: string;
@@ -332,9 +333,9 @@ export function buildAntigravityPreCompactPrepPrompt(input: {
     ].filter(Boolean)
     : [
       "OpenRig Antigravity automatic compaction preparation is now required.",
-      input.sampledAt
+      input.tokenReason ?? (input.sampledAt
         ? `Antigravity compaction-ceiling usage reached ${input.usedPercentage ?? "unknown"}% in the latest sample, taken at ${input.sampledAt}; configured Antigravity compaction threshold is ${input.thresholdPercent}%.`
-        : `Antigravity compaction-ceiling usage reached ${input.usedPercentage ?? "unknown"}%; configured Antigravity compaction threshold is ${input.thresholdPercent}%.`,
+        : `Antigravity compaction-ceiling usage reached ${input.usedPercentage ?? "unknown"}%; configured Antigravity compaction threshold is ${input.thresholdPercent}%.`),
     ];
 
   pieces.push(
@@ -482,7 +483,7 @@ export function createAntigravityCompactionRuntimeSpec(opts?: {
   return {
     runtime: "antigravity",
     runtimeLabel: "Antigravity (antigravity)",
-    resolvePolicy: (settingsStore) => settingsStore.resolveAntigravityCompactionPolicy(),
+    resolvePolicy: (settingsStore, context) => settingsStore.resolveAntigravityCompactionPolicy(context),
     resolveTranscriptPath: (sessionId) => resolveAntigravityTranscriptPath(sessionId, opts?.homeDir),
     buildPrepPrompt: buildAntigravityPreCompactPrepPrompt,
     // ADR 0003: NEVER append MANAGED_COMPACT_PREFIX or trailing arguments to `/compact` on agy,

@@ -574,6 +574,51 @@ describe("rig compact-plan", () => {
     }
   });
 
+  it("derives Codex and Claude default limits without overrides", async () => {
+    const { deps } = makeDeps({ nodesByRig: { "rig-0": [
+      node(), node({ runtime: "codex", canonicalSessionName: "dev@team" }),
+    ] } });
+    await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+    const plan = JSON.parse(logs.join(""));
+    expect(plan.codex.thresholdRoom[0]).toMatchObject({ effectiveThresholdTokens: 850000,
+      limit: { scope: "default", source: "default", value: 85, unit: "percent" } });
+    expect(plan.thresholdRoom[0]).toMatchObject({ effectiveThresholdTokens: 800000, limit: { scope: "default" } });
+  });
+
+  it("reports all three runtimes with model, source and effective limits", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "plan-limits-"));
+    try {
+      const configPath = join(dir, "config.json");
+      writeFileSync(configPath, JSON.stringify({ policies: {
+        claudeCompaction: { seats: { "dev@team": { thresholdTokens: 75_000 } } },
+        codexCompaction: { enabled: true, models: { "model-a.1": { thresholdTokens: 150_000 } } },
+        antigravityCompaction: { thresholdTokens: 95_000 },
+      } }));
+      const codex = { ...node({ runtime: "codex", canonicalSessionName: "test@team" }), model: "other",
+        modelObservation: { status: "observed", model: "model-a.1" },
+        contextUsage: { ...node().contextUsage!, source: "codex_token_count_jsonl", compactionTokens: 42_000 } };
+      const { deps } = makeDeps({ configPath, nodesByRig: { "rig-0": [
+        node({ canonicalSessionName: "dev@team" }), codex,
+        { ...node({ runtime: "antigravity", canonicalSessionName: "build@team" }), model: "model-b" },
+      ] } });
+      await compactPlanCommand(deps).parseAsync(["node", "rig", "--json"]);
+      const json = JSON.parse(logs.join(""));
+      expect(json.thresholdRoom[0]).toMatchObject({ effectiveThresholdTokens: 75_000, limit: { scope: "seat" } });
+      expect(json.codex.thresholdRoom[0]).toMatchObject({ model: "model-a.1", modelSource: "observed",
+        observedTokens: 42_000, estimatedMarginTokens: 850_000, effectiveThresholdTokens: 150_000,
+        limit: { scope: "model", source: "file", unit: "tokens" } });
+      expect(json.antigravity.thresholdRoom[0]).toMatchObject({ modelSource: "declared",
+        effectiveThresholdTokens: 95_000, limit: { scope: "harness" } });
+      logs = [];
+      await compactPlanCommand(deps).parseAsync(["node", "rig"]);
+      const text = logs.join("\n");
+      expect(text).toContain("Codex automatic compaction: on");
+      expect(text).toContain("150,000 tokens from model");
+      expect(text).toContain("75,000 tokens from seat");
+      expect(text).toContain("95,000 tokens from harness");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   describe("the room the automatic compaction threshold leaves before Claude's own compaction", () => {
     // A Claude Code 2.1.336+ sample: Claude's figure is a percent of its auto-compact window, and the full-window
     // percentage is separate. The full-window figure here is deliberately unrelated, to show the window comes from the

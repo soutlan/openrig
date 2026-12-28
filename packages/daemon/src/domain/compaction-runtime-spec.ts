@@ -46,7 +46,7 @@ export interface CompactionRuntimeSpec {
   /** Human-readable runtime name for operator error/status messages. */
   readonly runtimeLabel: string;
   /** Resolve this runtime's independent compaction policy snapshot from SettingsStore. */
-  resolvePolicy(settingsStore: SettingsStore): CompactionPolicySnapshot;
+  resolvePolicy(settingsStore: SettingsStore, context?: import("./compaction-threshold-overrides.js").ThresholdContext): CompactionPolicySnapshot;
   /** Optional fallback transcript path lookup by native conversation id when the attempt/poll lacks one. */
   resolveTranscriptPath?(sessionId: string): string | null;
   /** Require a known native conversation id (`sessionId`) before starting preparation (unless `--skip-map`). */
@@ -90,6 +90,7 @@ export interface CompactionRuntimeSpec {
     usedPercentage: number | null;
     sampledAt?: string | null;
     thresholdPercent: number;
+    tokenReason?: string;
     preCompactInstruction?: string | null;
     overflowCompactInstruction?: string | null;
     attemptId: string;

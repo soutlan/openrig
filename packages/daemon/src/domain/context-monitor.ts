@@ -1,7 +1,8 @@
 import type Database from "better-sqlite3";
 import type { ClaudeCompactionEnforcer } from "./claude-compaction-enforcer.js";
 import type { CompactionEnforcerRegistry } from "./compaction-enforcer-registry.js";
-import { compactionBasisPercentage, type ContextUsageStore } from "./context-usage-store.js";
+import { readClaudeEffectiveModel, readCodexEffectiveModel } from "./model-divergence/effective-model-readers.js";
+import { compactionBasisTokens, compactionBasisPercentage, type ContextUsageStore } from "./context-usage-store.js";
 import {
   isAttentionRequiredReadinessCode,
   type NodeBinding,
@@ -19,6 +20,7 @@ import { contextSampleOwnership } from "./context-sample-ownership.js";
 export const DEFAULT_POLL_INTERVAL_MS = 30_000;
 
 interface EligibleSession {
+  model: string | null;
   node_id: string;
   session_id: string;
   session_name: string;
@@ -186,6 +188,17 @@ export class ContextMonitor {
    * seat may take no turn after /compact, and only a turn refreshes its
    * sample.
    */
+  private activeModel(session: EligibleSession, usage: ContextUsage | null) {
+    try {
+      if (session.runtime === "antigravity") return usage?.compactionModel ?? session.model;
+      if (usage?.transcriptPath) {
+        if (session.runtime === "codex") return readCodexEffectiveModel(usage.transcriptPath) || session.model;
+        if (session.runtime === "claude-code") return readClaudeEffectiveModel(usage.transcriptPath) || session.model;
+      }
+    } catch { /* Missing native observations leave the declared model in effect. */ }
+    return session.model;
+  }
+
   private async maybeAutoCompact(
     session: EligibleSession,
     usage: ContextUsage | null,
@@ -198,13 +211,15 @@ export class ContextMonitor {
       const rejectedObservation = usage !== null && !sampleAccepted;
       // The enforcer compares Claude's compaction figure where there is one: it says how close Claude is to compacting.
       const percentage = !rejectedObservation && usage?.availability === "known" ? compactionBasisPercentage(usage) : null;
-      if (usage && usage.fresh && percentage != null) {
+      const usedTokens = !rejectedObservation && usage?.availability === "known" ? compactionBasisTokens(usage) : null;
+      const model = this.activeModel(session, rejectedObservation ? null : usage);
+      if (usage && usage.fresh && (percentage != null || usedTokens != null)) {
         await this.compactionEnforcer.maybeAutoCompact({
           nodeId: session.node_id,
           sessionName: session.session_name,
           cwd: session.cwd,
           runtime: session.runtime,
-          usedPercentage: percentage,
+          usedPercentage: percentage, usedTokens, model,
           sampledAt: usage.sampledAt,
           transcriptPath: usage.transcriptPath,
           sessionId: usage.sessionId,
@@ -221,7 +236,7 @@ export class ContextMonitor {
       // compacts (#2682).
       const prepared = await this.compactionEnforcer.drainPendingPreparedCompact?.({
         nodeId: session.node_id, sessionName: session.session_name, cwd: session.cwd, runtime: session.runtime,
-        lastUsedPercentage: percentage, transcriptPath: usage?.transcriptPath ?? null, sessionId: usage?.sessionId ?? null,
+        lastUsedPercentage: percentage, lastUsedTokens: usedTokens, model, transcriptPath: usage?.transcriptPath ?? null, sessionId: usage?.sessionId ?? null,
         ...(rejectedObservation ? { conversationChangeOnly: true } : {}),
         ...(!rejectedObservation && !usage?.sessionId ? { fallbackSessionId: hookSessionId } : {}),
         isObservationCurrent: phase => this.isCurrentSession(session, false, phase === "after_paste"),
@@ -236,6 +251,7 @@ export class ContextMonitor {
         ? (hookSessionId === usage?.sessionId ? hookSessionId : null)
         : usage?.sessionId ?? null;
       await this.compactionEnforcer.drainPendingPostCompactStage({
+        model,
         sessionName: session.session_name,
         cwd: session.cwd,
         runtime: session.runtime,
@@ -294,7 +310,7 @@ export class ContextMonitor {
         s.session_name,
         s.origin,
         s.created_at,
-        n.runtime,
+        n.runtime, n.model,
         s.resume_token,
         s.resume_provenance,
         s.resume_rotated_from,

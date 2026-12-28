@@ -179,6 +179,9 @@ export function settingsBrowser(store: SettingsStore, gateway: Record<string, un
         : describeDefaultReceiver(receiver));
   }
   if (resolved) {
+    for (const { key, value } of store.listCompactionThresholdOverrides()) {
+      add(key, "general", value, undefined, "file", "scalar", "Displayed daemon instance", "Read on each compaction poll.");
+    }
     for (const host of store.listFeedHostSubscriptions()) {
       const key = "feed.subscriptions." + host.hostId + ".enabled";
       const r = store.resolveFeedHostSubscription(key)!;
