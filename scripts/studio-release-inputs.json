@@ -1,6 +1,6 @@
 {
   "release": {
-    "upgradeFrom": ["0.8.0", "0.8.1", "0.8.2", "0.8.3", "0.8.4", "0.8.4-myopenrig.1", "0.8.4-myopenrig.2", "0.8.4-myopenrig.3", "0.8.4-myopenrig.4", "0.8.4-myopenrig.5", "0.8.4-myopenrig.6"],
+    "upgradeFrom": ["0.8.0", "0.8.1", "0.8.2", "0.8.3", "0.8.4", "0.8.4-myopenrig.1", "0.8.4-myopenrig.2", "0.8.4-myopenrig.3", "0.8.4-myopenrig.4", "0.8.4-myopenrig.5", "0.8.4-myopenrig.6", "0.8.4-myopenrig.7", "0.8.4-myopenrig.8", "0.8.4-myopenrig.9"],
     "customerOwned": ["studio.json", "extensions", "project", "data"]
   },
   "sdk": {
