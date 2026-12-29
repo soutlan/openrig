@@ -157,6 +157,22 @@ export async function buildStudioRelease({
     fail(`--core-version must be an exact version (x.y.z); got ${JSON.stringify(coreVersion ?? null)}.`);
   }
   const inputs = readJson(inputsFile);
+  const upgradeFrom = inputs.release?.upgradeFrom;
+  if (!Array.isArray(upgradeFrom)) {
+    fail(`${inputsFile}: release.upgradeFrom must be an array of release versions.`);
+  }
+  const forkMatch = /^(\d+\.\d+\.\d+)-myopenrig\.(\d+)$/.exec(coreVersion);
+  if (forkMatch) {
+    const [, baseVersion, revStr] = forkMatch;
+    const required = [baseVersion];
+    for (let n = 1; n < Number(revStr); n++) {
+      required.push(`${baseVersion}-myopenrig.${n}`);
+    }
+    const missing = required.filter((ver) => !upgradeFrom.includes(ver));
+    if (missing.length > 0) {
+      fail(`${inputsFile}: release.upgradeFrom is missing required upgrade edge(s) for ${coreVersion}: ${missing.join(", ")}.`);
+    }
+  }
   for (const key of ["sdk", "apps"]) {
     const rev = inputs[key]?.rev;
     if (typeof rev !== "string" || !REV.test(rev)) {

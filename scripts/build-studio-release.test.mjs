@@ -272,6 +272,21 @@ test("the shipped release inputs keep the upgrade edges from 0.8.0 through 0.8.4
   }
 });
 
+test("buildStudioRelease refuses a fork release when a prior upgrade edge is missing", async (t) => {
+  const root = fs.mkdtempSync(path.join(tmpdir(), "studio-missing-edge-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const inputsPath = path.join(root, "inputs.json");
+  fs.writeFileSync(inputsPath, JSON.stringify({
+    release: { upgradeFrom: ["0.8.4", "0.8.4-myopenrig.1"], customerOwned: ["studio.json"] },
+    sdk: { package: "@openrig/studio", rev: "b4ed0938cf94b0e1bfaef1a794f6bb1ed069219f" },
+    apps: { package: "@openrig/studio-apps", rev: "e92b110874a886dd0699ed0bcd56a4e8e3e94502", apps: ["files"], requires: { studioSdk: ">=0.9.0-pre.5 <0.10.0" }, runtime: { openrigCore: ">=0.8.0" } },
+  }));
+  await assert.rejects(
+    () => buildStudioRelease({ out: path.join(root, "out"), coreVersion: "0.8.4-myopenrig.3", inputs: inputsPath, log: () => {} }),
+    /missing required upgrade edge.*0\.8\.4-myopenrig\.2/,
+  );
+});
+
 test("a stock 0.8.4 Studio workspace upgrades cleanly to the shipped release and rolls back to 0.8.4 preserving customer files", { skip }, async (t) => {
   const cliDir = fileURLToPath(new URL("../packages/cli/", import.meta.url));
   const realSdk = findPackage("@openrig/studio", cliDir);
